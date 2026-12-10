@@ -2,10 +2,12 @@ import AppKit
 
 /// The Permissions window: the app icon and a heading, one card per
 /// permission with what it is for and a Turn On button, and a progress bar
-/// for the two (both required). Once they are all on it turns into a short
-/// "ready to use" page and closes itself about 5 s later, waiting while the
-/// pointer is over it (see PermissionGuide.page and DoneClose). The app
-/// checks the permissions and feeds every result to update(_:).
+/// for the two (both required). Once they are all on, the same page says
+/// "Ready to go" (heading and how to use it), both cards show "✓ On", the
+/// bar is full and an OK button shows under it; it closes itself about 5 s
+/// later, waiting while the pointer is over it (see PermissionGuide.page and
+/// DoneClose). The app checks the permissions and feeds every result to
+/// update(_:).
 final class PermissionWindow: NSObject, NSWindowDelegate {
     typealias Permission = PermissionRelaunch.Permission
 
@@ -18,15 +20,15 @@ final class PermissionWindow: NSObject, NSWindowDelegate {
     private static let cardWidth: CGFloat = 420
 
     private let window: NSWindow
-    private let checklist = NSStackView()
-    private let donePage = NSStackView()
+    private let page = NSStackView()
     private let headline = PermissionStyle.label(size: 19, weight: .bold, color: PermissionStyle.ink)
     private let subline = PermissionStyle.label(size: 14, color: PermissionStyle.secondary, wrapping: true)
     private var cards: [Permission: PermissionCard] = [:]
     private let progressBar = GradientProgressBar()
     private let progressLabel = PermissionStyle.label(size: 12.5, color: PermissionStyle.secondary)
-    private let doneTitle = PermissionStyle.label(size: 21, weight: .bold, color: PermissionStyle.ink)
-    private let doneBody = PermissionStyle.label(size: 14, color: PermissionStyle.secondary, wrapping: true)
+    /// The OK button under the progress bar, on the "ready" page only.
+    private let doneRow = NSStackView()
+    private let okButton = PillButton(title: L10n.text(.permissionDoneButton), target: nil, action: nil)
     private var snapshot = PermissionRelaunch.Snapshot(microphone: true, accessibility: true)
     /// Runs while the "ready" page is up: checks the pointer and closes the
     /// window when its time is up (PermissionGuide.DoneClose).
@@ -52,28 +54,25 @@ final class PermissionWindow: NSObject, NSWindowDelegate {
         window.isReleasedWhenClosed = false
         window.delegate = self
 
-        buildChecklist()
-        buildDonePage()
-        let pages = NSStackView(views: [checklist, donePage])
-        pages.orientation = .vertical
-        pages.spacing = 0
-        pages.translatesAutoresizingMaskIntoConstraints = false
+        buildPage()
+        page.translatesAutoresizingMaskIntoConstraints = false
         let root = FilledView(fill: PermissionStyle.background)
-        root.addSubview(pages)
+        root.addSubview(page)
         window.contentView = root
         NSLayoutConstraint.activate([
-            pages.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            pages.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            pages.topAnchor.constraint(equalTo: root.topAnchor),
-            pages.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            page.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            page.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            page.topAnchor.constraint(equalTo: root.topAnchor),
+            page.bottomAnchor.constraint(equalTo: root.bottomAnchor),
             root.widthAnchor.constraint(equalToConstant: Self.width),
         ])
         refresh()
     }
 
-    /// Icon, heading, the two cards and the progress footer. The top inset
-    /// leaves room for the (transparent) title bar.
-    private func buildChecklist() {
+    /// Icon, heading, the two cards, the progress footer and (on the
+    /// "ready" page) the OK button. The top inset leaves room for the
+    /// (transparent) title bar.
+    private func buildPage() {
         let icon = NSImageView()
         icon.image = NSApp.applicationIconImage
         icon.imageScaling = .scaleProportionallyUpOrDown
@@ -102,47 +101,26 @@ final class PermissionWindow: NSObject, NSWindowDelegate {
         footer.edgeInsets = NSEdgeInsets(top: 0, left: 24, bottom: 0, right: 24)
         footer.widthAnchor.constraint(equalToConstant: Self.width).isActive = true
 
-        for view in [icon, headline, subline, list, footer] as [NSView] { checklist.addArrangedSubview(view) }
-        checklist.orientation = .vertical
-        checklist.alignment = .centerX
-        checklist.spacing = 0
-        checklist.setCustomSpacing(10, after: icon)
-        checklist.setCustomSpacing(6, after: headline)
-        checklist.setCustomSpacing(18, after: subline)
-        checklist.setCustomSpacing(22, after: list)
-        checklist.edgeInsets = NSEdgeInsets(top: 44, left: 0, bottom: 20, right: 0)
-    }
+        // Right-aligned under the progress label, with the footer's insets.
+        okButton.target = self
+        okButton.action = #selector(doneClicked)
+        okButton.setPrimary(false)
+        doneRow.setViews([okButton], in: .trailing)
+        doneRow.orientation = .horizontal
+        doneRow.alignment = .centerY
+        doneRow.edgeInsets = NSEdgeInsets(top: 0, left: 24, bottom: 0, right: 24)
+        doneRow.widthAnchor.constraint(equalToConstant: Self.width).isActive = true
 
-    /// Big green check, "Ready to go", how to use it and an OK button.
-    private func buildDonePage() {
-        let circle = FilledView(fill: PermissionStyle.okSoft, radius: 28)
-        PermissionStyle.pin(circle, width: 56, height: 56)
-        let check = NSImageView()
-        check.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 24, weight: .bold))
-        check.contentTintColor = PermissionStyle.ok
-        check.translatesAutoresizingMaskIntoConstraints = false
-        circle.addSubview(check)
-        NSLayoutConstraint.activate([
-            check.centerXAnchor.constraint(equalTo: circle.centerXAnchor),
-            check.centerYAnchor.constraint(equalTo: circle.centerYAnchor),
-        ])
-        doneTitle.stringValue = L10n.text(.permissionDoneTitle)
-        doneTitle.alignment = .center
-        doneBody.alignment = .center
-        doneBody.preferredMaxLayoutWidth = Self.width - 64
-        let ok = PillButton(title: L10n.text(.permissionDoneButton), target: self, action: #selector(doneClicked))
-        ok.setPrimary(false)
-        ok.keyEquivalent = "\r"
-
-        for view in [circle, doneTitle, doneBody, ok] as [NSView] { donePage.addArrangedSubview(view) }
-        donePage.orientation = .vertical
-        donePage.alignment = .centerX
-        donePage.spacing = 0
-        donePage.setCustomSpacing(10, after: circle)
-        donePage.setCustomSpacing(8, after: doneTitle)
-        donePage.setCustomSpacing(24, after: doneBody)
-        donePage.edgeInsets = NSEdgeInsets(top: 60, left: 0, bottom: 22, right: 0)
+        for view in [icon, headline, subline, list, footer, doneRow] as [NSView] { page.addArrangedSubview(view) }
+        page.orientation = .vertical
+        page.alignment = .centerX
+        page.spacing = 0
+        page.setCustomSpacing(10, after: icon)
+        page.setCustomSpacing(6, after: headline)
+        page.setCustomSpacing(18, after: subline)
+        page.setCustomSpacing(22, after: list)
+        page.setCustomSpacing(14, after: footer)
+        page.edgeInsets = NSEdgeInsets(top: 44, left: 0, bottom: 20, right: 0)
     }
 
     var isVisible: Bool { window.isVisible }
@@ -170,10 +148,12 @@ final class PermissionWindow: NSObject, NSWindowDelegate {
     /// window is open.
     func update(_ snapshot: PermissionRelaunch.Snapshot) {
         guard snapshot != self.snapshot else { scheduleCloseIfDone(); return }
+        let pageChanged = PermissionGuide.page(snapshot) != PermissionGuide.page(self.snapshot)
         self.snapshot = snapshot
         refresh()
         if window.isVisible {
-            fitToContent()
+            // The OK row comes or goes: grow or shrink smoothly.
+            fitToContent(animated: pageChanged)
             onFrameChange?()
         }
         scheduleCloseIfDone()
@@ -201,35 +181,30 @@ final class PermissionWindow: NSObject, NSWindowDelegate {
         }
     }
 
+    /// The one page for both states: only the heading, the cards, the bar
+    /// and the OK row change.
     private func refresh() {
-        switch PermissionGuide.page(snapshot) {
-        case .checklist:
-            checklist.isHidden = false
-            donePage.isHidden = true
-            headline.stringValue = L10n.text(.permissionHeadNeeded)
-            subline.attributedStringValue = PermissionStyle.lines(
-                L10n.text(.permissionSubNeeded),
-                size: 14, color: PermissionStyle.secondary, spacing: 3, alignment: .center)
-            let now = Date()
-            for permission in Permission.allCases {
-                cards[permission]?.apply(PermissionGuide.rowStyle(permission, snapshot),
-                                         addHint: PermissionGuide.showsAddHint(permission, clickedAt: clickedTurnOn,
-                                                                               now: now, snapshot))
-            }
-            let done = PermissionGuide.requiredProgress(snapshot)
-            progressBar.fraction = CGFloat(done) / CGFloat(PermissionGuide.requiredCount)
-            progressLabel.stringValue = L10n.format(.permissionProgress, done, PermissionGuide.requiredCount)
-        case .done:
-            checklist.isHidden = true
-            donePage.isHidden = false
-            doneBody.attributedStringValue = PermissionStyle.lines(L10n.text(.permissionDoneBody), size: 14,
-                                                                   color: PermissionStyle.secondary,
-                                                                   spacing: 4, alignment: .center)
+        let isDone = PermissionGuide.page(snapshot) == .done
+        headline.stringValue = L10n.text(isDone ? .permissionDoneTitle : .permissionHeadNeeded)
+        subline.attributedStringValue = PermissionStyle.lines(
+            L10n.text(isDone ? .permissionDoneBody : .permissionSubNeeded),
+            size: 14, color: PermissionStyle.secondary, spacing: 3, alignment: .center)
+        let now = Date()
+        for permission in Permission.allCases {
+            cards[permission]?.apply(PermissionGuide.rowStyle(permission, snapshot),
+                                     addHint: PermissionGuide.showsAddHint(permission, clickedAt: clickedTurnOn,
+                                                                           now: now, snapshot))
         }
+        progressBar.fraction = CGFloat(PermissionGuide.progressFraction(snapshot))
+        progressLabel.stringValue = L10n.format(.permissionProgress, PermissionGuide.requiredProgress(snapshot),
+                                                PermissionGuide.requiredCount)
+        doneRow.isHidden = !isDone
+        // Return presses OK only while it shows.
+        okButton.keyEquivalent = isDone ? "\r" : ""
     }
 
     /// Size the window to the page; keep the top edge where it is.
-    func fitToContent() {
+    func fitToContent(animated: Bool = false) {
         guard let content = window.contentView else { return }
         content.layoutSubtreeIfNeeded()
         let size = content.fittingSize
@@ -238,7 +213,7 @@ final class PermissionWindow: NSObject, NSWindowDelegate {
         window.setContentSize(size)
         var frame = window.frame
         frame.origin.y = top - frame.height
-        window.setFrame(frame, display: true)
+        window.setFrame(frame, display: true, animate: animated)
     }
 
     /// While the window is open on the "ready" page, check the pointer

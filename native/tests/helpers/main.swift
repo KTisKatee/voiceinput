@@ -430,6 +430,13 @@ check(PermissionGuide.requiredProgress(noRequired) == 0, "none on: 0")
 check(PermissionGuide.requiredProgress(noAX) == 1, "Microphone only: 1")
 check(PermissionGuide.requiredProgress(noMic) == 1, "Accessibility only counts too: 1")
 check(PermissionGuide.requiredProgress(allOn) == 2, "both on: 2")
+check(PermissionGuide.progressFraction(noRequired) == 0, "none on: empty bar")
+check(PermissionGuide.progressFraction(noAX) == 0.5, "one on: half bar")
+check(PermissionGuide.progressFraction(allOn) == 1, "ready page: full bar")
+// The "ready" page is the same page with every card green and a full bar.
+for permission in PermissionRelaunch.Permission.allCases {
+    check(PermissionGuide.rowStyle(permission, allOn) == .granted, "ready page: \(permission) card shows On")
+}
 
 // Which card style each row gets: every missing one is coral.
 check(PermissionGuide.rowStyle(.microphone, noMic) == .requiredMissing, "Microphone missing: coral")
@@ -447,31 +454,76 @@ for trigger in [PermissionGuide.Trigger.launch, .statusCheck] {
     for permission in PermissionRelaunch.Permission.allCases {
         for mic in [PermissionGuide.MicrophoneStatus.notAsked, .denied, .granted] {
             for pending in [false, true] {
-                check(PermissionGuide.requestAction(permission, trigger: trigger, microphone: mic,
-                                                    microphoneRequestPending: pending) == .nothing,
-                      "no system request without a click (\(permission))")
+                for prompted in [nil, Date(timeIntervalSinceReferenceDate: 0)] as [Date?] {
+                    check(PermissionGuide.requestAction(permission, trigger: trigger, microphone: mic,
+                                                        microphoneRequestPending: pending,
+                                                        accessibilityPromptedAt: prompted,
+                                                        now: Date(timeIntervalSinceReferenceDate: 100)) == .nothing,
+                          "no system request without a click (\(permission))")
+                }
             }
         }
     }
 }
-check(PermissionGuide.requestAction(.microphone, trigger: .userClick, microphone: .notAsked,
-                                    microphoneRequestPending: false) == .microphonePrompt,
+let promptTime = Date(timeIntervalSinceReferenceDate: 2_000_000)
+func click(_ permission: PermissionRelaunch.Permission, mic: PermissionGuide.MicrophoneStatus = .notAsked,
+           pending: Bool = false, prompted: Date? = nil,
+           at now: Date = promptTime) -> PermissionGuide.RequestAction {
+    PermissionGuide.requestAction(permission, trigger: .userClick, microphone: mic, microphoneRequestPending: pending,
+                                  accessibilityPromptedAt: prompted, now: now)
+}
+check(click(.microphone, mic: .notAsked) == .microphonePrompt,
       "Microphone never asked: the system prompt only, no System Settings")
-check(PermissionGuide.requestAction(.microphone, trigger: .userClick, microphone: .notAsked,
-                                    microphoneRequestPending: true) == .nothing,
-      "Microphone prompt already up: nothing")
-check(PermissionGuide.requestAction(.microphone, trigger: .userClick, microphone: .denied,
-                                    microphoneRequestPending: false) == .openSettings,
-      "Microphone denied: System Settings")
-// Accessibility: the system request on every click (macOS prompts only
-// while undecided), whatever the microphone is doing.
+check(click(.microphone, mic: .notAsked, pending: true) == .nothing, "Microphone prompt already up: nothing")
+check(click(.microphone, mic: .denied) == .openSettings, "Microphone denied: System Settings")
+check(click(.microphone, mic: .notAsked, prompted: promptTime, at: promptTime.addingTimeInterval(60))
+      == .microphonePrompt, "an earlier Accessibility request does not change the Microphone click")
+// Accessibility: the first click makes the system request only (its prompt
+// opens System Settings itself), whatever the microphone is doing. A
+// later click 3 s or more after that request (the permission still off)
+// opens System Settings: the prompt does not come up again once denied.
+// Sooner, nothing (the prompt may still be up).
+check(PermissionGuide.accessibilityPromptWait == 3, "a second click opens System Settings 3 s after the request")
 for mic in [PermissionGuide.MicrophoneStatus.notAsked, .denied, .granted] {
     for pending in [false, true] {
-        check(PermissionGuide.requestAction(.accessibility, trigger: .userClick, microphone: mic,
-                                            microphoneRequestPending: pending) == .requestThenOpenSettings,
-              "Accessibility click: request (adds VoiceInput to the list), then System Settings")
+        check(click(.accessibility, mic: mic, pending: pending) == .accessibilityPrompt,
+              "Accessibility first click: the system request only, no System Settings")
+        check(click(.accessibility, mic: mic, pending: pending, prompted: promptTime,
+                    at: promptTime.addingTimeInterval(PermissionGuide.accessibilityPromptWait)) == .openSettings,
+              "Accessibility clicked again 3 s after the request: System Settings")
     }
 }
+check(click(.accessibility, prompted: promptTime, at: promptTime) == .nothing,
+      "Accessibility clicked again at once: nothing (no second prompt, no System Settings)")
+check(click(.accessibility, prompted: promptTime, at: promptTime.addingTimeInterval(2.9)) == .nothing,
+      "Accessibility clicked again 2.9 s after the request: nothing yet")
+check(click(.accessibility, prompted: promptTime, at: promptTime.addingTimeInterval(600)) == .openSettings,
+      "Accessibility clicked again 10 minutes later: System Settings")
+
+// The Permissions window comes to the front only at the check where a
+// permission goes from off to on.
+let axOnly = PermissionRelaunch.Snapshot(microphone: false, accessibility: true)
+func gained(_ before: PermissionRelaunch.Snapshot?, _ after: PermissionRelaunch.Snapshot) -> Bool {
+    PermissionGuide.gainedPermission(before: before, after: after)
+}
+check(gained(noAX, allOn), "Accessibility turned on: to the front")
+check(gained(axOnly, allOn), "Microphone turned on: to the front")
+check(gained(noRequired, noAX), "one of two turned on: to the front")
+check(gained(noRequired, axOnly), "Accessibility alone turned on: to the front")
+check(gained(noRequired, allOn), "both turned on at once: to the front")
+for snapshot in [noRequired, noAX, axOnly, allOn] {
+    check(!gained(snapshot, snapshot), "no change since the last check: stays where it is")
+    check(!gained(nil, snapshot), "first check (launch decides): not from here")
+}
+check(!gained(allOn, noAX), "a permission turned off: not to the front")
+check(gained(noAX, axOnly), "Accessibility on while Microphone went off: to the front")
+
+// A permission relaunch starts the new instance in front (it opens the
+// Permissions window); a plain restart does not take the focus.
+check(PermissionRelaunch.activatesNewInstance(tried: [.accessibility]), "permission relaunch: new instance in front")
+check(PermissionRelaunch.activatesNewInstance(tried: [.microphone, .accessibility]),
+      "relaunch for both: new instance in front")
+check(!PermissionRelaunch.activatesNewInstance(tried: []), "plain restart: stays in the background")
 
 // "Can't find VoiceInput in the list? Drag this icon …": only from
 // PermissionGuide.addHintDelay (3 s) after a Turn On click on

@@ -121,8 +121,8 @@ cat > "${APP:?}/Contents/Info.plist" <<PLIST
     <key>CFBundleName</key><string>VoiceInput</string>
     <key>CFBundleDisplayName</key><string>VoiceInput</string>
     <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
-    <key>CFBundleVersion</key><string>1.0.1</string>
-    <key>CFBundleShortVersionString</key><string>1.0.1</string>
+    <key>CFBundleVersion</key><string>1.0.2</string>
+    <key>CFBundleShortVersionString</key><string>1.0.2</string>
     <key>CFBundleExecutable</key><string>VoiceInput</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleIconFile</key><string>VoiceInput.icns</string>

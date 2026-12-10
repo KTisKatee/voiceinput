@@ -116,7 +116,7 @@ enum L10n {
         case .permissionAddHint: pair = ("列表里找不到 VoiceInput？\n把下面这个图标拖进系统设置的列表里", "Can’t find VoiceInput in the list? Drag the icon below into the list in System Settings.")
         case .permissionShowInFinder: pair = ("在访达中显示", "Show in Finder")
         case .permissionDoneTitle: pair = ("可以用了", "Ready to go")
-        case .permissionDoneBody: pair = ("按住右 ⌘ 说话，松开就打字。", "Hold Right ⌘ and speak; let go and it types.")
+        case .permissionDoneBody: pair = ("按住右 ⌘ 说话，松开就打字。\n双击右 ⌘ 可以连续说一长段。", "Hold Right ⌘ and speak; let go and it types.\nDouble-tap Right ⌘ to dictate a long stretch.")
         case .permissionDoneButton: pair = ("好的", "OK")
         }
         return chinese ? pair.0 : pair.1

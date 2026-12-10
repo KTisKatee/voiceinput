@@ -19,6 +19,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var missingPermissions: [L10n.Key] = []
     private var permissionTimer: Timer?
     private var microphoneRequestPending = false
+    // When the system Accessibility request was made in this run
+    // (PermissionGuide.requestAction).
+    private var accessibilityPromptedAt: Date?
     // The first failed hotkey tap attempt with Accessibility on, in the
     // current run of failures (PermissionRelaunch.hotkeyStuck).
     private var tapFailingSince: Date?
@@ -901,11 +904,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if mic != .authorized { missing.append(.microphone) }
         if !accessibility { missing.append(.accessibility) }
         // A permission missing at the last check is granted now (and this
-        // process sees it): say so.
-        let regained = permissionsChecked && missingPermissions.contains { !missing.contains($0) }
+        // process sees it): say so, and bring the Permissions window to the
+        // front (once, at this change), over System Settings.
+        let before = permissionsChecked ? permissionSnapshot : nil
         permissionsChecked = true
         missingPermissions = missing
+        let regained = PermissionGuide.gainedPermission(before: before, after: permissionSnapshot)
         permissionWindow.update(permissionSnapshot)
+        if regained { permissionWindow.show() }
 
         // The hotkey tap is tried in this process first, on every check:
         // with Accessibility on, or with Input Monitoring the user turned on
@@ -965,11 +971,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Turn On in the Permissions window or an "Open … settings" menu item
     /// (PermissionGuide.requestAction). Microphone never asked: the system
-    /// prompt only. Otherwise System Settings at the matching page;
-    /// Accessibility is requested first on every click, which puts
-    /// VoiceInput in that list (a few seconds later, if it is still off, the
-    /// Permissions window also offers the app icon to drag into the list in
-    /// case it is not there).
+    /// prompt only. Accessibility: the system request only, whose prompt
+    /// opens System Settings and puts VoiceInput in the list; a later click
+    /// (the prompt may not have come up) opens System Settings. A few
+    /// seconds after the first click, if it is still off, the Permissions
+    /// window also offers the app icon to drag into the list in case it is
+    /// not there. Otherwise System Settings at the matching page.
     private func turnOnPermission(_ permission: PermissionRelaunch.Permission) {
         fastProbeUntil = Date().addingTimeInterval(5 * 60)
         let status: PermissionGuide.MicrophoneStatus
@@ -979,25 +986,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         default: status = .denied
         }
         let action = PermissionGuide.requestAction(permission, trigger: .userClick, microphone: status,
-                                                   microphoneRequestPending: microphoneRequestPending)
+                                                   microphoneRequestPending: microphoneRequestPending,
+                                                   accessibilityPromptedAt: accessibilityPromptedAt, now: Date())
+        if permission == .accessibility { permissionWindow.noteTurnOnClicked(permission) }
         switch action {
         case .nothing:
             return
         case .microphonePrompt:
             requestMicrophone()
-            return
-        case .requestThenOpenSettings:
-            permissionWindow.noteTurnOnClicked(permission)
+        case .accessibilityPrompt:
+            accessibilityPromptedAt = Date()
             // The click may come from the menu, with another app in front:
             // the request is made for the active app.
             NSApp.activate(ignoringOtherApps: true)
-            // Accessibility: the prompt is asynchronous (AXUIElement.h).
+            // The prompt is asynchronous (AXUIElement.h).
             let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
             _ = AXIsProcessTrustedWithOptions(options)
         case .openSettings:
-            break
+            openSettingsPane(permission == .microphone ? "Privacy_Microphone" : "Privacy_Accessibility")
         }
-        openSettingsPane(permission == .microphone ? "Privacy_Microphone" : "Privacy_Accessibility")
     }
 
     private static func permission(_ key: L10n.Key) -> PermissionRelaunch.Permission {
@@ -1097,7 +1104,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     guard let self else { return }
                     let configuration = NSWorkspace.OpenConfiguration()
                     configuration.createsNewApplicationInstance = true
-                    configuration.activates = false
+                    // A permission relaunch opens the Permissions window
+                    // there: in front, not behind System Settings.
+                    configuration.activates = PermissionRelaunch.activatesNewInstance(tried: tried)
                     configuration.arguments = PermissionRelaunch.relaunchArguments(
                         pid: getpid(), tried: tried,
                         hideDownloadWindow: self.foregroundDownloading && !self.downloadWindow.isVisible,

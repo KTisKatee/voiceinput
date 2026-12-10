@@ -156,6 +156,14 @@ enum PermissionRelaunch {
         }
     }
 
+    /// Whether the relaunched instance is brought to the front as it
+    /// starts: when it is a permission relaunch (`tried` not empty), as it
+    /// then opens the Permissions window (PermissionGuide.atLaunch), which
+    /// would otherwise stay behind System Settings.
+    static func activatesNewInstance(tried: Set<Permission>) -> Bool {
+        !tried.isEmpty
+    }
+
     /// Arguments for the new instance: wait for this one to exit, the
     /// permissions relaunched for so far (sorted, comma-separated), and the
     /// model of a download running in the background, which the new
@@ -323,6 +331,11 @@ enum PermissionGuide {
 
     static let requiredCount = 2
 
+    /// How full the progress bar is, 0 to 1: full on the "ready" page.
+    static func progressFraction(_ snapshot: PermissionRelaunch.Snapshot) -> Double {
+        Double(requiredProgress(snapshot)) / Double(requiredCount)
+    }
+
     enum RowStyle: Equatable {
         /// Green icon and "✓ On", no button.
         case granted
@@ -377,18 +390,34 @@ enum PermissionGuide {
         case nothing
         /// The system Microphone prompt (no System Settings).
         case microphonePrompt
+        /// The system Accessibility request alone (no System Settings): its
+        /// prompt has an Open System Settings button that goes to the right
+        /// page, with VoiceInput already in the list.
+        case accessibilityPrompt
         /// System Settings at the permission's page.
         case openSettings
-        /// The system request first (it should put VoiceInput in the System
-        /// Settings list), then System Settings at that page. Made on every
-        /// click: macOS only prompts while the permission is undecided.
-        case requestThenOpenSettings
     }
+
+    /// How long after the Accessibility request a click on it again opens
+    /// System Settings instead.
+    static let accessibilityPromptWait: TimeInterval = 3
 
     /// No system permission prompt ever comes up by itself: only a click on
     /// a permission does anything.
+    /// - accessibilityPromptedAt: when the system Accessibility request was
+    ///   made in this run, nil if not yet.
+    ///
+    /// Accessibility: the first click makes the system request only. macOS
+    /// prompts only while the permission is undecided, and no public API
+    /// tells whether it was denied before (AXIsProcessTrusted is just on or
+    /// off; the TCC database is not readable without Full Disk Access). So a
+    /// later click, at least accessibilityPromptWait after the request with
+    /// the permission still off, opens System Settings: if the prompt did
+    /// not come up (denied before), the second click still does something.
+    /// A click sooner than that does nothing (the prompt may be up).
     static func requestAction(_ permission: PermissionRelaunch.Permission, trigger: Trigger,
-                              microphone: MicrophoneStatus, microphoneRequestPending: Bool) -> RequestAction {
+                              microphone: MicrophoneStatus, microphoneRequestPending: Bool,
+                              accessibilityPromptedAt: Date?, now: Date) -> RequestAction {
         guard trigger == .userClick else { return .nothing }
         switch permission {
         case .microphone:
@@ -398,8 +427,21 @@ enum PermissionGuide {
             case .openSettings: return .openSettings
             }
         case .accessibility:
-            return .requestThenOpenSettings
+            guard let prompted = accessibilityPromptedAt else { return .accessibilityPrompt }
+            return now.timeIntervalSince(prompted) >= accessibilityPromptWait ? .openSettings : .nothing
         }
+    }
+
+    /// Whether this permission check turned a permission on (off at the
+    /// previous check, on now). Only then is the Permissions window brought
+    /// to the front, once: not on every check, and not after the user closed
+    /// it unless a permission changes again.
+    /// - before: the previous check, nil at the first check (the launch
+    ///   decides then, see atLaunch).
+    static func gainedPermission(before: PermissionRelaunch.Snapshot?,
+                                 after: PermissionRelaunch.Snapshot) -> Bool {
+        guard let before else { return false }
+        return (!before.microphone && after.microphone) || (!before.accessibility && after.accessibility)
     }
 
     /// How long after a Turn On click the "not in the list?" help may show:
