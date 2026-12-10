@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FF9A62"/>
+      <stop offset="1" stop-color="#E8473B"/>
+    </linearGradient>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="125%">
+      <feDropShadow dx="0" dy="12" stdDeviation="14" flood-color="#000" flood-opacity="0.28"/>
+    </filter>
+    <mask id="grille">
+      <rect width="1024" height="1024" fill="#FFFFFF"/>
+      <rect x="436" y="300" width="152" height="34" rx="17" fill="#000000"/>
+      <rect x="436" y="372" width="110" height="34" rx="17" fill="#000000"/>
+      <rect x="436" y="444" width="152" height="34" rx="17" fill="#000000"/>
+      <rect x="436" y="516" width="84" height="34" rx="17" fill="#000000"/>
+    </mask>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)" filter="url(#shadow)"/>
+  <!-- microphone whose grille slots are ragged, left-aligned lines of text: what goes in comes out typed -->
+  <rect x="404" y="214" width="216" height="372" rx="108" fill="#FFFFFF" mask="url(#grille)"/>
+  <path d="M318 470 a194 194 0 0 0 388 0" fill="none" stroke="#FFFFFF" stroke-width="52" stroke-linecap="round"/>
+  <rect x="486" y="660" width="52" height="104" fill="#FFFFFF"/>
+  <rect x="384" y="744" width="256" height="52" rx="26" fill="#FFFFFF"/>
+</svg>

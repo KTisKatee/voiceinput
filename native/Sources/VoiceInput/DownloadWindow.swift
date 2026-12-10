@@ -1,0 +1,182 @@
+import AppKit
+
+/// Small window showing a model download: model name, progress bar and size.
+/// Closing it (or "Continue in Background") only hides it; the download goes
+/// on and the progress line in the menu brings it back. The app owns the
+/// download; this window only reports and forwards the two button actions.
+final class DownloadWindow: NSObject, NSWindowDelegate {
+    var onCancel: (() -> Void)?
+    var onRetry: (() -> Void)?
+    /// The window was brought to the front (the app may move it).
+    var onShow: (() -> Void)?
+
+    private enum State { case downloading, done, failed }
+    private var state = State.downloading
+    private let window: NSWindow
+    private let headline = NSTextField(labelWithString: "")
+    private let detail = NSTextField(wrappingLabelWithString: "")
+    private let progress = NSProgressIndicator()
+    private let primary = NSButton(title: "", target: nil, action: nil)
+    private let secondary = NSButton(title: "", target: nil, action: nil)
+    private var closeTimer: Timer?
+    private let width: CGFloat = 380
+
+    override init() {
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 160),
+                          styleMask: [.titled, .closable], backing: .buffered, defer: true)
+        super.init()
+        window.title = L10n.text(.downloadWindowTitle)
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+
+        headline.font = .boldSystemFont(ofSize: NSFont.systemFontSize)
+        headline.lineBreakMode = .byTruncatingMiddle
+        detail.preferredMaxLayoutWidth = width
+        detail.textColor = .secondaryLabelColor
+        progress.style = .bar
+        progress.minValue = 0
+        progress.maxValue = 100
+        progress.isIndeterminate = true
+        for button in [primary, secondary] {
+            button.bezelStyle = .rounded
+            button.target = self
+        }
+        primary.keyEquivalent = "\r"
+        primary.action = #selector(primaryClicked)
+        secondary.action = #selector(secondaryClicked)
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let buttons = NSStackView(views: [spacer, secondary, primary])
+        buttons.orientation = .horizontal
+        buttons.spacing = 8
+        let stack = NSStackView(views: [headline, progress, detail, buttons])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 10
+        stack.setCustomSpacing(16, after: detail)
+        stack.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 18, right: 20)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let content = NSView()
+        content.addSubview(stack)
+        window.contentView = content
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: content.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            headline.widthAnchor.constraint(equalToConstant: width),
+            progress.widthAnchor.constraint(equalToConstant: width),
+            detail.widthAnchor.constraint(equalToConstant: width),
+            buttons.widthAnchor.constraint(equalToConstant: width),
+        ])
+    }
+
+    var isVisible: Bool { window.isVisible }
+
+    /// Bring the window to the front. The app is a menu-bar app, so it has
+    /// to activate itself first or the window opens behind other apps.
+    func show() {
+        closeTimer?.invalidate(); closeTimer = nil
+        NSApp.activate(ignoringOtherApps: true)
+        if !window.isVisible {
+            fitToContent()
+            window.center()
+        }
+        window.makeKeyAndOrderFront(nil)
+        onShow?()
+    }
+
+    var nsWindow: NSWindow { window }
+
+    /// Size the window to its content (the failure text can take two lines).
+    func fitToContent() {
+        guard let content = window.contentView else { return }
+        content.layoutSubtreeIfNeeded()
+        window.setContentSize(content.fittingSize)
+    }
+
+    func hide() {
+        closeTimer?.invalidate(); closeTimer = nil
+        window.orderOut(nil)
+    }
+
+    /// total 0 means the size is not known yet.
+    func showProgress(model: String, done: Int64, total: Int64) {
+        state = .downloading
+        closeTimer?.invalidate(); closeTimer = nil
+        headline.stringValue = L10n.format(.downloadWindowModel, model)
+        if total > 0 {
+            let percent = Int(100 * done / total)
+            progress.stopAnimation(nil)
+            progress.isIndeterminate = false
+            progress.doubleValue = Double(percent)
+            detail.stringValue = L10n.format(.downloadWindowProgress,
+                                             Double(done) / 1_000_000_000,
+                                             Double(total) / 1_000_000_000, percent)
+        } else {
+            progress.isIndeterminate = true
+            progress.startAnimation(nil)
+            detail.stringValue = L10n.text(.downloadWindowPreparing)
+        }
+        progress.isHidden = false
+        setButtons(primary: L10n.text(.downloadBackground), secondary: L10n.text(.downloadCancel))
+    }
+
+    /// Downloaded and verified. A visible window says so and closes itself
+    /// about 1.5 s later; a hidden one stays hidden.
+    func showDone(model: String) {
+        state = .done
+        headline.stringValue = model
+        progress.stopAnimation(nil)
+        progress.isIndeterminate = false
+        progress.doubleValue = 100
+        progress.isHidden = false
+        detail.stringValue = L10n.text(.downloadDone)
+        setButtons(primary: nil, secondary: nil)
+        closeTimer?.invalidate()
+        guard window.isVisible else { return }
+        let timer = Timer(timeInterval: 1.5, repeats: false) { [weak self] _ in
+            self?.closeTimer = nil
+            self?.window.orderOut(nil)
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        closeTimer = timer
+    }
+
+    /// retryIn: seconds until the app retries on its own, if it will.
+    func showFailed(model: String, reason: String, retryIn: Int?) {
+        state = .failed
+        closeTimer?.invalidate(); closeTimer = nil
+        headline.stringValue = L10n.format(.downloadWindowModel, model)
+        progress.isHidden = true
+        progress.stopAnimation(nil)
+        var text = L10n.format(.downloadWindowFailed, reason)
+        if let retryIn { text += "\n" + L10n.format(.downloadAutoRetry, retryIn) }
+        detail.stringValue = text
+        setButtons(primary: L10n.text(.downloadRetryButton), secondary: L10n.text(.downloadCancel))
+    }
+
+    private func setButtons(primary primaryTitle: String?, secondary secondaryTitle: String?) {
+        primary.title = primaryTitle ?? ""
+        primary.isHidden = primaryTitle == nil
+        secondary.title = secondaryTitle ?? ""
+        secondary.isHidden = secondaryTitle == nil
+    }
+
+    @objc private func primaryClicked() {
+        switch state {
+        case .downloading, .done: hide()
+        case .failed: onRetry?()
+        }
+    }
+
+    @objc private func secondaryClicked() {
+        hide()
+        onCancel?()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        closeTimer?.invalidate(); closeTimer = nil
+    }
+}

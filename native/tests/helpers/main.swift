@@ -1,0 +1,622 @@
+// Checks for the Foundation-only helpers in Sources/VoiceInput/Recordings.swift
+// and StartupPolicy.swift. `swift test` cannot run without Xcode, so
+// tests/test_swift_helpers.py compiles this file together with them and runs
+// the result.
+// Exits 1 if any check fails.
+import Foundation
+
+var failures = 0
+var checks = 0
+func check(_ condition: Bool, _ label: String, line: Int = #line) {
+    checks += 1
+    if !condition {
+        failures += 1
+        print("FAIL line \(line): \(label)")
+    }
+}
+
+let temporary = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+
+// One file per recording, named for the owning process.
+let first = PTTRecordings.newURL(in: temporary)
+let second = PTTRecordings.newURL(in: temporary)
+check(first != second, "two recordings get different files")
+check(first.deletingLastPathComponent().standardizedFileURL == temporary.standardizedFileURL,
+      "recording lives in the given directory")
+check(first.lastPathComponent.hasPrefix("voiceinput-ptt-\(getpid())-"), "name carries the pid")
+check(first.pathExtension == "wav", "recording is a .wav")
+check(PTTRecordings.ownerPID(ofFileName: first.lastPathComponent) == getpid(), "pid parses back")
+
+// Only our own names are recognized.
+let uuid = UUID().uuidString
+check(PTTRecordings.ownerPID(ofFileName: "voiceinput-ptt-42-\(uuid).wav") == 42, "plain name")
+check(PTTRecordings.ownerPID(ofFileName: "voiceinput.wav") == nil, "old fixed name is not ours")
+check(PTTRecordings.ownerPID(ofFileName: "voiceinput-seg-abc-1.wav") == nil, "segment files are not touched")
+check(PTTRecordings.ownerPID(ofFileName: "voiceinput-ptt-42-\(uuid).wav.part") == nil, "other suffix")
+check(PTTRecordings.ownerPID(ofFileName: "voiceinput-ptt-x-\(uuid).wav") == nil, "non-numeric pid")
+check(PTTRecordings.ownerPID(ofFileName: "voiceinput-ptt-0-\(uuid).wav") == nil, "pid 0")
+check(PTTRecordings.ownerPID(ofFileName: "voiceinput-ptt-42-notauuid.wav") == nil, "bad uuid")
+
+// Startup cleanup removes only recordings whose owner is gone.
+let fm = FileManager.default
+let dead = PTTRecordings.newURL(in: temporary, pid: 111)
+let alive = PTTRecordings.newURL(in: temporary, pid: 222)
+let segment = temporary.appendingPathComponent("voiceinput-seg-abc-1.wav")
+let legacy = temporary.appendingPathComponent("voiceinput.wav")
+for url in [dead, alive, segment, legacy] { fm.createFile(atPath: url.path, contents: Data([1])) }
+let stale = PTTRecordings.stale(in: temporary, isAlive: { $0 == 222 })
+check(stale.map(\.lastPathComponent) == [dead.lastPathComponent], "only the dead owner's file is stale")
+for url in stale { PTTRecordings.remove(url.path) }
+check(!fm.fileExists(atPath: dead.path), "stale recording removed")
+check(fm.fileExists(atPath: alive.path), "live owner's recording kept")
+check(fm.fileExists(atPath: segment.path), "segment WAV kept")
+check(fm.fileExists(atPath: legacy.path), "legacy file kept")
+check(PTTRecordings.processIsAlive(getpid()), "this process is alive")
+PTTRecordings.remove(temporary.appendingPathComponent("missing.wav").path)  // no crash
+
+// Pending requests: push-to-talk answers come back in order.
+var pending = PendingTranscriptions()
+check(pending.isEmpty, "starts empty")
+pending.sent(recording: "/a.wav")
+pending.sent(recording: "/b.wav")
+check(!pending.isEmpty, "pending after a recording is sent")
+check(pending.answeredRecording() == "/a.wav", "first answer matches the first recording")
+check(!pending.isEmpty, "second still pending")
+check(pending.answeredRecording() == "/b.wav", "second answer matches the second recording")
+check(pending.isEmpty, "empty after both answers")
+check(pending.answeredRecording() == nil, "unexpected answer is ignored")
+
+// Segments are matched by id and count as pending too.
+pending.sent(segment: 7)
+check(!pending.isEmpty, "segment keeps it pending")
+pending.answered(segment: 8)
+check(!pending.isEmpty, "a different id does not clear it")
+pending.answered(segment: 7)
+check(pending.isEmpty, "matching id clears it")
+
+// Abandoned segments (finalize timeout/abort) stop blocking a model switch;
+// their late answers are reported so the caller drops them.
+pending.sent(segment: 10)
+pending.sent(segment: 11)
+pending.abandon(segments: [10, 12])
+check(!pending.isEmpty, "a segment not abandoned is still pending")
+pending.abandon(segments: [11])
+check(pending.isEmpty, "abandoned segments no longer count as pending")
+check(pending.answered(segment: 10) == false, "late answer for an abandoned segment is dropped")
+check(pending.answered(segment: 10) == true, "the drop is reported only once")
+check(pending.answered(segment: 12) == true, "abandoning an id never sent does not drop its answer")
+pending.sent(segment: 13)
+check(pending.answered(segment: 13) == true, "a live segment answer is delivered")
+pending.sent(recording: "/e.wav")
+pending.abandon(segments: [99])
+check(!pending.isEmpty, "abandoning segments leaves recordings pending")
+check(pending.answeredRecording() == "/e.wav", "recording still answered in order")
+pending.sent(segment: 14)
+pending.abandon(segments: [14])
+_ = pending.daemonExited()
+check(pending.abandoned.isEmpty, "daemon exit forgets abandoned ids")
+
+// Daemon exit: everything is cleared, only recordings are returned for deletion.
+pending.sent(recording: "/c.wav")
+pending.sent(segment: 9)
+pending.sent(recording: "/d.wav")
+check(pending.daemonExited() == ["/c.wav", "/d.wav"], "exit returns unanswered recordings")
+check(pending.isEmpty, "exit clears everything")
+
+// Output that reaches the main queue after the exit is dropped: Daemon
+// checks `exited` before delivering ready/text/error, and a segment answer
+// is refused even for an id it never sent.
+var crashed = PendingTranscriptions()
+check(!crashed.exited, "a new daemon has not exited")
+crashed.sent(segment: 30)
+check(crashed.answered(segment: 30) == true, "an answer before the exit is delivered")
+crashed.sent(segment: 31)
+_ = crashed.daemonExited()
+check(crashed.exited, "exit is remembered")
+check(crashed.answered(segment: 31) == false, "a segment answer after the exit is dropped")
+check(crashed.answered(segment: 32) == false, "any segment id after the exit is dropped")
+check(crashed.answeredRecording() == nil, "no recording is answered after the exit")
+
+// Which daemon output lines are dropped (Daemon.handle asks before delivering).
+// Before the exit nothing is dropped; after it only a push-to-talk result
+// (text, no id) still gets through, since its WAV was deleted at the exit.
+let readyLine: [String: Any] = ["ready": true]
+let textLine: [String: Any] = ["text": "hello"]
+let emptyTextLine: [String: Any] = ["text": ""]
+let errorLine: [String: Any] = ["error": "boom"]
+let segmentLine: [String: Any] = ["id": 5, "text": "seg"]
+let segmentErrorLine: [String: Any] = ["id": 5, "error": "boom"]
+let live = PendingTranscriptions()
+for line in [readyLine, textLine, errorLine, segmentLine, segmentErrorLine] {
+    check(!live.dropsOutput(line), "nothing is dropped before the exit: \(line)")
+}
+check(!crashed.dropsOutput(textLine), "a push-to-talk result after the exit is delivered")
+check(!crashed.dropsOutput(emptyTextLine), "an empty push-to-talk result after the exit is delivered")
+check(crashed.dropsOutput(readyLine), "ready after the exit is dropped: the dead daemon stays unusable")
+check(crashed.dropsOutput(["ready": false]), "any ready line after the exit is dropped")
+check(crashed.dropsOutput(errorLine), "an error after the exit is dropped")
+check(crashed.dropsOutput(segmentLine), "a segment result after the exit is dropped")
+check(crashed.dropsOutput(segmentErrorLine), "a segment error after the exit is dropped")
+check(crashed.dropsOutput(["text": 3]), "a non-string text after the exit is dropped")
+check(crashed.dropsOutput([:]), "an empty object after the exit is dropped")
+
+// A request is pending only if it was actually written to the daemon.
+var sending = PendingTranscriptions()
+var writes = 0
+check(sending.send(recording: "/f.wav", write: { writes += 1; return false }) == false,
+      "failed recording send is reported")
+check(writes == 1, "send tries the write once")
+check(sending.isEmpty && !sending.hasRecordings, "failed recording send leaves nothing pending")
+check(sending.answeredRecording() == nil, "no answer is expected for an unsent recording")
+check(sending.send(segment: 20, write: { false }) == false, "failed segment send is reported")
+check(sending.isEmpty, "failed segment send leaves nothing pending")
+check(sending.answered(segment: 20) == true, "an unsent segment was never abandoned")
+check(sending.send(recording: "/g.wav", write: { true }), "successful recording send")
+check(sending.hasRecordings, "sent recording is pending")
+check(sending.send(recording: "/h.wav", write: { false }) == false, "a later failed send")
+check(sending.answeredRecording() == "/g.wav", "a failed send does not shift the answer order")
+check(sending.answeredRecording() == nil, "the failed recording was never queued")
+check(sending.send(segment: 21, write: { true }), "successful segment send")
+check(!sending.isEmpty, "sent segment is pending")
+check(!sending.hasRecordings, "a pending segment is not a pending recording")
+sending.answered(segment: 21)
+check(sending.isEmpty, "segment answered")
+
+// hasRecordings (keeps the push-to-talk "working" icon) follows the queue.
+var icon = PendingTranscriptions()
+icon.sent(recording: "/i.wav")
+icon.sent(recording: "/j.wav")
+_ = icon.answeredRecording()
+check(icon.hasRecordings, "one of two answered: still working")
+_ = icon.answeredRecording()
+check(!icon.hasRecordings, "both answered: idle")
+icon.sent(recording: "/k.wav")
+_ = icon.daemonExited()
+check(!icon.hasRecordings, "daemon exit clears pending recordings")
+
+// Startup model: a saved choice wins; otherwise a model already on this Mac
+// is used and remembered (the build default if both are there); only a Mac
+// with no model asks.
+let small = "Qwen3-ASR-0.6B-MLX-8bit"
+let large = "Qwen3-ASR-1.7B-MLX-8bit"
+let choices = [small, large]
+check(StartupModel.decide(saved: nil, onDisk: [], buildDefault: large, choices: choices) == .ask,
+      "fresh install with no model asks")
+check(StartupModel.decide(saved: nil, onDisk: [small], buildDefault: large, choices: choices) == .use(small, remember: true),
+      "only the small model on disk: use it, no download of the default")
+check(StartupModel.decide(saved: nil, onDisk: [large], buildDefault: large, choices: choices) == .use(large, remember: true),
+      "only the default on disk: use it")
+check(StartupModel.decide(saved: nil, onDisk: [small, large], buildDefault: large, choices: choices) == .use(large, remember: true),
+      "both on disk: the build default")
+check(StartupModel.decide(saved: nil, onDisk: [large, small], buildDefault: small, choices: choices) == .use(small, remember: true),
+      "both on disk with a 0.6B default build: the build default")
+check(StartupModel.decide(saved: small, onDisk: [large], buildDefault: large, choices: choices) == .use(small, remember: false),
+      "a saved choice wins even if another model is on disk")
+check(StartupModel.decide(saved: large, onDisk: [], buildDefault: large, choices: choices) == .use(large, remember: false),
+      "a saved choice not on disk is kept (and downloaded)")
+check(StartupModel.decide(saved: "Qwen3-ASR-9B", onDisk: [], buildDefault: large, choices: choices) == .ask,
+      "an unknown saved name counts as no choice")
+check(StartupModel.decide(saved: "Qwen3-ASR-9B", onDisk: [small], buildDefault: large, choices: choices) == .use(small, remember: true),
+      "an unknown saved name is replaced by the model on disk")
+check(StartupModel.decide(saved: nil, onDisk: ["Qwen3-ASR-9B"], buildDefault: large, choices: choices) == .ask,
+      "a non-selectable model on disk does not count")
+
+// Permission status line from the child process.
+typealias Snapshot = PermissionRelaunch.Snapshot
+typealias Abilities = PermissionRelaunch.Abilities
+let mixed = Abilities(microphone: true, hotkey: false)
+check(PermissionRelaunch.format(mixed) == "VIPermissions microphone=1 hotkey=0", "status line format")
+check(PermissionRelaunch.parse(PermissionRelaunch.format(mixed)) == mixed, "status line round-trips")
+check(PermissionRelaunch.parse(PermissionRelaunch.format(mixed) + "\n") == mixed, "trailing newline is fine")
+check(PermissionRelaunch.parse("") == nil, "empty output is no answer")
+check(PermissionRelaunch.parse("VIPermissions microphone=1") == nil, "a missing field is no answer")
+check(PermissionRelaunch.parse("VIPermissions microphone=1 hotkey=2") == nil, "a bad value is no answer")
+check(PermissionRelaunch.parse("VIPermissions hotkey=1 hotkey=1") == nil, "a repeated field is no answer")
+check(PermissionRelaunch.parse("VIPermissions microphone=1 input=1 accessibility=1") == nil,
+      "the old three-field line is no answer")
+check(PermissionRelaunch.parse("noise\n" + PermissionRelaunch.format(mixed)) == nil, "extra lines are no answer")
+check(PermissionRelaunch.parse("Other microphone=1 hotkey=1") == nil, "wrong prefix is no answer")
+
+// Only Microphone and Accessibility: no Input Monitoring anywhere.
+check(PermissionRelaunch.Permission.allCases == [.microphone, .accessibility], "two permissions")
+
+// The hotkey tap is retried in this process for inProcessTapGrace after
+// Accessibility is on before a child process is asked.
+let failStart = Date(timeIntervalSinceReferenceDate: 2_000_000)
+let grace = PermissionRelaunch.inProcessTapGrace
+func stuck(accessibility: Bool = true, listening: Bool = false, since: Date? = failStart, after: TimeInterval) -> Bool {
+    PermissionRelaunch.hotkeyStuck(accessibility: accessibility, listening: listening, tapFailingSince: since,
+                                   now: failStart.addingTimeInterval(after))
+}
+check(grace == 3, "the tap is retried here for about 3 s first")
+check(!stuck(after: 0), "first failure: retry here, not stuck yet")
+check(!stuck(after: grace - 0.1), "just under the grace: not stuck yet")
+check(stuck(after: grace), "failing for the grace with Accessibility on: stuck")
+check(stuck(after: 120), "still failing later: stuck")
+check(!stuck(listening: true, after: 120), "the tap runs: not stuck")
+check(!stuck(accessibility: false, after: 120), "Accessibility off: not stuck (nothing to fix by relaunching)")
+check(!stuck(since: nil, after: 120), "no failure recorded: not stuck")
+
+// When to ask a fresh child process.
+check(PermissionRelaunch.needsFreshCheck(microphone: false, hotkeyStuck: false), "microphone missing: ask a child process")
+check(PermissionRelaunch.needsFreshCheck(microphone: true, hotkeyStuck: true), "hotkey stuck here: ask a child process")
+check(!PermissionRelaunch.needsFreshCheck(microphone: true, hotkeyStuck: false),
+      "microphone on, hotkey fine or Accessibility off: no child process")
+
+// Stale grants: what a fresh process can use and this one cannot.
+let freshAll = Abilities(microphone: true, hotkey: true)
+let freshNone = Abilities(microphone: false, hotkey: false)
+check(PermissionRelaunch.staleGrants(microphone: false, hotkeyStuck: false, fresh: Abilities(microphone: true, hotkey: false))
+      == [.microphone], "microphone granted outside this process")
+check(PermissionRelaunch.staleGrants(microphone: true, hotkeyStuck: true, fresh: freshAll) == [.accessibility],
+      "hotkey stuck here, a fresh process can listen: relaunch for Accessibility")
+check(PermissionRelaunch.staleGrants(microphone: true, hotkeyStuck: false, fresh: freshAll).isEmpty,
+      "hotkey not stuck here (still within the grace, or running): no relaunch for it")
+check(PermissionRelaunch.staleGrants(microphone: true, hotkeyStuck: true, fresh: freshNone).isEmpty,
+      "a fresh process cannot listen either: a relaunch would not help")
+check(PermissionRelaunch.staleGrants(microphone: true, hotkeyStuck: false, fresh: freshNone).isEmpty,
+      "a permission revoked outside is not a reason to relaunch")
+check(PermissionRelaunch.staleGrants(microphone: false, hotkeyStuck: true, fresh: freshAll) == [.microphone, .accessibility],
+      "both")
+
+// When a relaunch is allowed.
+let idle = PermissionRelaunch.Conditions(staleGrants: [.accessibility], triedBefore: [], recording: false,
+                                         transcriptionsPending: false, modalOpen: false)
+check(PermissionRelaunch.shouldRelaunch(idle), "idle with a stale grant relaunches")
+var blocked = idle
+blocked.staleGrants = []
+check(!PermissionRelaunch.shouldRelaunch(blocked), "no stale grant: no relaunch")
+blocked = idle; blocked.recording = true
+check(!PermissionRelaunch.shouldRelaunch(blocked), "never while recording or dictating")
+blocked = idle; blocked.transcriptionsPending = true
+check(!PermissionRelaunch.shouldRelaunch(blocked), "never with a transcription outstanding")
+blocked = idle; blocked.modalOpen = true
+check(!PermissionRelaunch.shouldRelaunch(blocked), "never under an alert")
+blocked = idle; blocked.triedBefore = [.accessibility]
+check(!PermissionRelaunch.shouldRelaunch(blocked), "a relaunch already tried for the same grant does not loop")
+var later = idle
+later.staleGrants = [.accessibility, .microphone]
+later.triedBefore = [.accessibility]
+check(PermissionRelaunch.shouldRelaunch(later), "a newly granted permission after a relaunch relaunches again")
+var micGrant = idle
+micGrant.staleGrants = [.microphone]
+check(PermissionRelaunch.shouldRelaunch(micGrant), "a stale microphone grant relaunches")
+
+// What a relaunch was for works in the new instance.
+let bothOn = Snapshot(microphone: true, accessibility: true)
+check(PermissionRelaunch.relaunchWorked(.accessibility, bothOn, hotkeyListening: true), "Accessibility on and hotkey running")
+check(!PermissionRelaunch.relaunchWorked(.accessibility, bothOn, hotkeyListening: false),
+      "Accessibility on but the hotkey still fails: not worked")
+check(!PermissionRelaunch.relaunchWorked(.accessibility, Snapshot(microphone: true, accessibility: false), hotkeyListening: true),
+      "hotkey from Input Monitoring but Accessibility off: not worked")
+check(PermissionRelaunch.relaunchWorked(.microphone, Snapshot(microphone: true, accessibility: false), hotkeyListening: false),
+      "microphone on")
+check(!PermissionRelaunch.relaunchWorked(.microphone, Snapshot(microphone: false, accessibility: true), hotkeyListening: true),
+      "microphone still off")
+
+// Relaunch arguments round-trip.
+let relaunchArgs = PermissionRelaunch.relaunchArguments(pid: 4321, tried: [.microphone, .accessibility], hideDownloadWindow: true)
+check(relaunchArgs == ["--vi-wait-for-pid", "4321", "--vi-permission-relaunch", "accessibility,microphone",
+                       "--vi-download-window-hidden"], "relaunch arguments")
+check(PermissionRelaunch.waitPID(in: ["/app"] + relaunchArgs) == 4321, "wait pid parses back")
+check(PermissionRelaunch.triedBefore(in: ["/app"] + relaunchArgs) == [.microphone, .accessibility], "tried set parses back")
+let manualArgs = PermissionRelaunch.relaunchArguments(pid: 7, tried: [], hideDownloadWindow: false)
+check(manualArgs == ["--vi-wait-for-pid", "7"], "a plain restart only waits")
+check(PermissionRelaunch.triedBefore(in: manualArgs).isEmpty, "a plain restart tried nothing")
+check(PermissionRelaunch.waitPID(in: ["/app"]) == nil, "a normal launch waits for nobody")
+check(PermissionRelaunch.waitPID(in: ["/app", "--vi-wait-for-pid"]) == nil, "missing pid")
+check(PermissionRelaunch.waitPID(in: ["/app", "--vi-wait-for-pid", "x"]) == nil, "non-numeric pid")
+check(PermissionRelaunch.waitPID(in: ["/app", "--vi-wait-for-pid", "0"]) == nil, "pid 0")
+check(PermissionRelaunch.triedBefore(in: ["/app", "--vi-permission-relaunch", "accessibility,bogus"]) == [.accessibility],
+      "unknown permission names are ignored")
+check(PermissionRelaunch.triedBefore(in: ["/app", "--vi-permission-relaunch", "input"]).isEmpty,
+      "the old input reason from an earlier version is ignored")
+
+// A download running in the background goes on in the relaunched instance.
+let backgroundArgs = PermissionRelaunch.relaunchArguments(pid: 9, tried: [.accessibility], hideDownloadWindow: false,
+                                                          backgroundDownload: large)
+check(backgroundArgs == ["--vi-wait-for-pid", "9", "--vi-permission-relaunch", "accessibility",
+                         "--vi-background-download", large], "background download argument")
+check(PermissionRelaunch.backgroundDownload(in: ["/app"] + backgroundArgs, choices: choices) == large,
+      "background download model parses back")
+check(PermissionRelaunch.waitPID(in: ["/app"] + backgroundArgs) == 9, "wait pid still parses next to it")
+check(PermissionRelaunch.backgroundDownload(in: ["/app"] + relaunchArgs, choices: choices) == nil,
+      "no background download argument: nothing to resume")
+check(PermissionRelaunch.backgroundDownload(in: ["/app", "--vi-background-download"], choices: choices) == nil,
+      "missing model name")
+check(PermissionRelaunch.backgroundDownload(in: ["/app", "--vi-background-download", "Qwen3-ASR-9B"], choices: choices) == nil,
+      "an unknown model is not downloaded")
+
+// Switching models while a download runs.
+check(ModelSwitch.action(target: small, targetOnDisk: true, downloading: nil) == .load,
+      "no download running: just load")
+check(ModelSwitch.action(target: small, targetOnDisk: false, downloading: nil) == .load,
+      "no download running, target missing: load (which downloads it)")
+check(ModelSwitch.action(target: small, targetOnDisk: true, downloading: large) == .loadKeepingDownload,
+      "back to a downloaded model: switch now, the download goes on")
+check(ModelSwitch.action(target: small, targetOnDisk: false, downloading: large) == .cancelDownloadThenLoad,
+      "to another model that needs a download: stop the running one first")
+check(ModelSwitch.action(target: large, targetOnDisk: false, downloading: large) == .followDownload,
+      "to the model being downloaded: keep its download")
+check(ModelSwitch.action(target: large, targetOnDisk: true, downloading: large) == .followDownload,
+      "to the model being downloaded, whatever the disk says: keep its download")
+
+// When that download ends.
+check(ModelSwitch.finish(model: large, selected: small, switchWaiting: false) == .keepInBackground,
+      "a background download does not take over the user's choice")
+check(ModelSwitch.finish(model: large, selected: large, switchWaiting: false) == .useDownloaded,
+      "the selected model's download is used")
+check(ModelSwitch.finish(model: large, selected: small, switchWaiting: true) == .loadSelected,
+      "a switch waiting for the stop loads the selected model")
+check(ModelSwitch.finish(model: large, selected: large, switchWaiting: true) == .loadSelected,
+      "a waiting switch wins even if it came back to the same model")
+
+// The menu line of a download for a model that is not the selected one.
+typealias Line = BackgroundDownload.Line
+check(BackgroundDownload.line(model: nil, selected: small, running: false, stopping: false, stopped: nil) == .hidden,
+      "no download yet: no line")
+check(BackgroundDownload.line(model: large, selected: small, running: true, stopping: false, stopped: nil) == .downloading,
+      "background download running: progress line")
+check(BackgroundDownload.line(model: large, selected: large, running: true, stopping: false, stopped: nil) == .hidden,
+      "the selected model's download uses the first menu line instead")
+check(BackgroundDownload.line(model: large, selected: small, running: true, stopping: true, stopped: nil) == .hidden,
+      "a download told to stop shows no progress line")
+check(BackgroundDownload.line(model: large, selected: small, running: false, stopping: false, stopped: .paused) == .paused,
+      "a cancelled background download keeps a line to resume it")
+check(BackgroundDownload.line(model: large, selected: small, running: false, stopping: false, stopped: .failed) == .failed,
+      "a failed background download keeps a line to reopen its window")
+check(BackgroundDownload.line(model: large, selected: small, running: false, stopping: false, stopped: nil) == .hidden,
+      "a finished background download leaves no line")
+check(BackgroundDownload.line(model: large, selected: large, running: false, stopping: false, stopped: .paused) == .hidden,
+      "once its model is selected the first menu line takes over")
+check(BackgroundDownload.line(model: large, selected: small, running: true, stopping: false, stopped: .failed) == .downloading,
+      "running again: the progress line, whatever ended before")
+
+// Permissions window: both permissions are required. It opens at launch
+// while either is missing, or to confirm a permission relaunch; says "ready"
+// (and closes itself) exactly when both are on.
+let allOn = Snapshot(microphone: true, accessibility: true)
+let noMic = Snapshot(microphone: false, accessibility: true)
+let noAX = Snapshot(microphone: true, accessibility: false)
+let noRequired = Snapshot(microphone: false, accessibility: false)
+var everySnapshot: [Snapshot] = []
+for microphone in [false, true] {
+    for accessibility in [false, true] {
+        everySnapshot.append(Snapshot(microphone: microphone, accessibility: accessibility))
+    }
+}
+check(PermissionGuide.atLaunch(noMic, relaunchedForPermissions: false) == .show, "missing Microphone opens it")
+check(PermissionGuide.atLaunch(noAX, relaunchedForPermissions: false) == .show, "missing Accessibility opens it")
+check(PermissionGuide.atLaunch(noAX, relaunchedForPermissions: true) == .show,
+      "after a relaunch, Accessibility still missing: the checklist, not all set")
+check(PermissionGuide.atLaunch(allOn, relaunchedForPermissions: false) == .none, "nothing missing: no window")
+check(PermissionGuide.atLaunch(allOn, relaunchedForPermissions: true) == .showAllSet,
+      "a permission relaunch with everything on shows all set")
+for snapshot in everySnapshot where snapshot != allOn {
+    for relaunched in [false, true] {
+        check(PermissionGuide.atLaunch(snapshot, relaunchedForPermissions: relaunched) == .show,
+              "any permission missing opens the window at launch (\(snapshot))")
+    }
+}
+check(PermissionGuide.requiredGranted(allOn), "both on: granted")
+check(!PermissionGuide.requiredGranted(noAX), "Accessibility missing: not granted")
+check(!PermissionGuide.requiredGranted(noMic), "Microphone missing: not granted")
+check(PermissionGuide.microphoneButton(.notAsked, requestPending: false) == .request, "never asked: the system prompt")
+check(PermissionGuide.microphoneButton(.notAsked, requestPending: true) == .none, "prompt already up: nothing")
+check(PermissionGuide.microphoneButton(.denied, requestPending: false) == .openSettings, "denied: System Settings")
+check(PermissionGuide.microphoneButton(.granted, requestPending: false) == .openSettings, "granted: System Settings")
+
+// What the window shows: "ready" only with both on, the checklist otherwise.
+check(PermissionGuide.page(allOn) == .done, "everything on: ready")
+check(PermissionGuide.page(noAX) == .checklist, "Accessibility missing: the checklist, not ready")
+check(PermissionGuide.page(noMic) == .checklist, "Microphone missing: the checklist")
+for snapshot in everySnapshot {
+    check((PermissionGuide.page(snapshot) == .done) == (snapshot == allOn),
+          "ready exactly when both are on (\(snapshot))")
+}
+
+// The "ready" page closes itself 5 s after it shows; the pointer over the
+// window pauses that, and after it leaves the page closes 2 s later.
+typealias DoneClose = PermissionGuide.DoneClose
+check(DoneClose.delay(hovering: false, hoveredBefore: false) == 5, "not hovered: closes after about 5 s")
+check(DoneClose.delay(hovering: true, hoveredBefore: false) == nil, "pointer over the window: paused")
+check(DoneClose.delay(hovering: true, hoveredBefore: true) == nil, "still over the window: paused")
+check(DoneClose.delay(hovering: false, hoveredBefore: true) == 2, "pointer left: closes 2 s later")
+check(DoneClose.firstDelay > DoneClose.afterHoverDelay, "the first wait is the longer one")
+
+// Progress: how many of the two permissions are on.
+check(PermissionGuide.requiredCount == 2, "two required permissions")
+check(PermissionGuide.requiredProgress(noRequired) == 0, "none on: 0")
+check(PermissionGuide.requiredProgress(noAX) == 1, "Microphone only: 1")
+check(PermissionGuide.requiredProgress(noMic) == 1, "Accessibility only counts too: 1")
+check(PermissionGuide.requiredProgress(allOn) == 2, "both on: 2")
+
+// Which card style each row gets: every missing one is coral.
+check(PermissionGuide.rowStyle(.microphone, noMic) == .requiredMissing, "Microphone missing: coral")
+check(PermissionGuide.rowStyle(.accessibility, noAX) == .requiredMissing, "Accessibility missing: coral")
+check(PermissionGuide.rowStyle(.microphone, noAX) == .granted, "Microphone on: green")
+check(PermissionGuide.rowStyle(.accessibility, noMic) == .granted, "Accessibility on: green")
+for permission in PermissionRelaunch.Permission.allCases {
+    check(PermissionGuide.rowStyle(permission, noRequired) == .requiredMissing,
+          "all missing: every card coral (\(permission))")
+}
+
+// System permission prompts only come from a click: never at launch, never
+// from the periodic check, whatever is missing.
+for trigger in [PermissionGuide.Trigger.launch, .statusCheck] {
+    for permission in PermissionRelaunch.Permission.allCases {
+        for mic in [PermissionGuide.MicrophoneStatus.notAsked, .denied, .granted] {
+            for pending in [false, true] {
+                check(PermissionGuide.requestAction(permission, trigger: trigger, microphone: mic,
+                                                    microphoneRequestPending: pending) == .nothing,
+                      "no system request without a click (\(permission))")
+            }
+        }
+    }
+}
+check(PermissionGuide.requestAction(.microphone, trigger: .userClick, microphone: .notAsked,
+                                    microphoneRequestPending: false) == .microphonePrompt,
+      "Microphone never asked: the system prompt only, no System Settings")
+check(PermissionGuide.requestAction(.microphone, trigger: .userClick, microphone: .notAsked,
+                                    microphoneRequestPending: true) == .nothing,
+      "Microphone prompt already up: nothing")
+check(PermissionGuide.requestAction(.microphone, trigger: .userClick, microphone: .denied,
+                                    microphoneRequestPending: false) == .openSettings,
+      "Microphone denied: System Settings")
+// Accessibility: the system request on every click (macOS prompts only
+// while undecided), whatever the microphone is doing.
+for mic in [PermissionGuide.MicrophoneStatus.notAsked, .denied, .granted] {
+    for pending in [false, true] {
+        check(PermissionGuide.requestAction(.accessibility, trigger: .userClick, microphone: mic,
+                                            microphoneRequestPending: pending) == .requestThenOpenSettings,
+              "Accessibility click: request (adds VoiceInput to the list), then System Settings")
+    }
+}
+
+// "Can't find VoiceInput in the list? Drag this icon …": only from
+// PermissionGuide.addHintDelay (3 s) after a Turn On click on
+// Accessibility, and only while it is still off.
+let clickTime = Date(timeIntervalSinceReferenceDate: 1_000_000)
+let afterDelay = clickTime.addingTimeInterval(PermissionGuide.addHintDelay)
+func hint(_ permission: PermissionRelaunch.Permission, _ clicked: [PermissionRelaunch.Permission: Date],
+          at now: Date, _ snapshot: PermissionRelaunch.Snapshot) -> Bool {
+    PermissionGuide.showsAddHint(permission, clickedAt: clicked, now: now, snapshot)
+}
+check(PermissionGuide.addHintDelay == 3, "the hint waits about 3 s after the click")
+check(!hint(.accessibility, [:], at: afterDelay, noRequired), "no click yet: no hint")
+check(!hint(.accessibility, [.accessibility: clickTime], at: clickTime, noAX), "Accessibility just clicked: no hint yet")
+check(!hint(.accessibility, [.accessibility: clickTime], at: clickTime.addingTimeInterval(2.9), noAX),
+      "Accessibility clicked 2.9 s ago: no hint yet")
+check(hint(.accessibility, [.accessibility: clickTime], at: afterDelay, noAX),
+      "Accessibility clicked 3 s ago and off: hint")
+check(hint(.accessibility, [.accessibility: clickTime], at: clickTime.addingTimeInterval(60), noAX),
+      "Accessibility still off a minute later: hint stays")
+check(!hint(.accessibility, [.accessibility: clickTime], at: afterDelay, allOn), "Accessibility turned on: hint gone")
+check(!hint(.accessibility, [.microphone: clickTime], at: afterDelay, noRequired),
+      "a click on Microphone does not add the hint to Accessibility")
+check(!hint(.microphone, [.microphone: clickTime, .accessibility: clickTime], at: afterDelay, noRequired),
+      "Microphone never gets the hint (it is asked in a prompt)")
+
+// The menu's permission lines are rebuilt only when their state changes.
+let menuA = PermissionGuide.MenuState(missing: [.accessibility], restart: false)
+check(menuA == PermissionGuide.MenuState(missing: [.accessibility], restart: false), "same lines: no rebuild")
+check(menuA != PermissionGuide.MenuState(missing: [], restart: false), "Accessibility turned on: rebuild")
+check(menuA != PermissionGuide.MenuState(missing: [.accessibility], restart: true), "restart line added: rebuild")
+check(menuA != PermissionGuide.MenuState(missing: [.microphone, .accessibility], restart: false), "another one missing: rebuild")
+
+// Both windows open: Permissions above, download below, no overlap, centered.
+let screen = CGRect(origin: CGPoint(x: 0, y: 25), size: CGSize(width: 1440, height: 875))
+let permissionSize = CGSize(width: 500, height: 330)
+let downloadSize = CGSize(width: 420, height: 160)
+let stacked = PermissionGuide.stackedOrigins(visible: screen, top: permissionSize, bottom: downloadSize)
+check(stacked.top.y >= stacked.bottom.y + downloadSize.height + 8, "the Permissions window sits above, with a gap")
+let screenTop: CGFloat = screen.origin.y + screen.size.height
+let screenMidX: CGFloat = screen.origin.x + screen.size.width / 2
+let screenMidY: CGFloat = screen.origin.y + screen.size.height / 2
+check(stacked.top.y + permissionSize.height <= screenTop && stacked.bottom.y >= screen.origin.y, "both on screen")
+let topMidX: CGFloat = stacked.top.x + permissionSize.width / 2
+let bottomMidX: CGFloat = stacked.bottom.x + downloadSize.width / 2
+check(abs(topMidX - screenMidX) < 1 && abs(bottomMidX - screenMidX) < 1, "both centered horizontally")
+let middle: CGFloat = (stacked.bottom.y + stacked.top.y + permissionSize.height) / 2
+check(abs(middle - screenMidY) < 1, "the pair is centered vertically")
+let tiny = CGRect(origin: CGPoint(x: 0, y: 0), size: CGSize(width: 400, height: 400))
+let squeezed = PermissionGuide.stackedOrigins(visible: tiny, top: permissionSize, bottom: downloadSize)
+let tinyLeft: CGFloat = tiny.origin.x
+check(squeezed.bottom.y == tiny.origin.y, "too small a screen: the download window keeps the bottom edge")
+check(squeezed.bottom.x >= tinyLeft && squeezed.top.x >= tinyLeft, "too small a screen: nothing goes off the left")
+
+// The start cue of a Right ⌘ press waits tapMax (the app uses 0.35 s): a
+// press released sooner is a tap, maybe the first half of a double-tap, and
+// plays no start cue; a double-tap plays only the lock cue.
+let tapMax = 0.35
+check(StartCue.delay(tapMax: tapMax) == tapMax, "the cue waits exactly as long as a tap can last")
+check(StartCue.isTap(heldFor: 0.1, tapMax: tapMax), "0.1 s: a tap")
+check(StartCue.isTap(heldFor: 0.349, tapMax: tapMax), "just under tapMax: a tap")
+check(!StartCue.isTap(heldFor: 0.35, tapMax: tapMax), "tapMax: push-to-talk")
+check(!StartCue.isTap(heldFor: 2, tapMax: tapMax), "2 s: push-to-talk")
+check(StartCue.plays(stillHeld: true, heldFor: 0.35, tapMax: tapMax), "still held when the delay ends: start cue")
+check(StartCue.plays(stillHeld: true, heldFor: 0.6, tapMax: tapMax), "still held, timer late: start cue")
+check(!StartCue.plays(stillHeld: false, heldFor: 0.35, tapMax: tapMax),
+      "released before the delay ended (a tap, or the first press of a double-tap): no start cue")
+check(!StartCue.plays(stillHeld: true, heldFor: 0.2, tapMax: tapMax), "never before tapMax")
+for hold in stride(from: 0.0, through: 1.0, by: 0.05) {
+    // A press gets a start cue exactly when its release is not a tap: so
+    // a tap never plays a start cue and push-to-talk always does.
+    check(StartCue.plays(stillHeld: true, heldFor: hold, tapMax: tapMax) == !StartCue.isTap(heldFor: hold, tapMax: tapMax),
+          "start cue iff not a tap (\(hold) s)")
+}
+
+// The engine may start slowly: the cue waits only what is left of tapMax
+// after the press, never a negative time.
+check(StartCue.delay(tapMax: tapMax, elapsed: 0) == tapMax, "fast engine start: the cue waits tapMax")
+check(abs(StartCue.delay(tapMax: tapMax, elapsed: 0.2) - 0.15) < 1e-9, "engine took 0.2 s: the cue waits the other 0.15 s")
+check(StartCue.delay(tapMax: tapMax, elapsed: 0.35) == 0, "engine took tapMax: the cue is due now")
+check(StartCue.delay(tapMax: tapMax, elapsed: 1.2) == 0, "engine took longer than tapMax: due now, not negative")
+
+// Right ⌘ push-to-talk follows Right ⌘'s own device bit (0x10), not the
+// Command flag that either ⌘ sets. Raw flags as macOS sends them:
+// Command 0x100000, Left ⌘ device bit 0x08, Right ⌘ 0x10, plus 0x100.
+let rightCmd: Int64 = 54, leftCmd: Int64 = 55, shiftKey: Int64 = 56
+let cmdFlag: UInt64 = 0x100000, leftBit: UInt64 = 0x08, rightBit: UInt64 = 0x10, base: UInt64 = 0x100
+/// Feeds flagsChanged events through RightCommandHotkey.edge as Hotkey does
+/// and returns the edges seen and whether Right ⌘ is still held at the end.
+func runHotkey(_ events: [(Int64, UInt64)]) -> (edges: [RightCommandHotkey.Edge], held: Bool) {
+    var held = false
+    var edges: [RightCommandHotkey.Edge] = []
+    for (keycode, flags) in events {
+        if let edge = RightCommandHotkey.edge(keycode: keycode, flags: flags, held: held) {
+            edges.append(edge)
+            held = edge == .press
+        }
+    }
+    return (edges, held)
+}
+check(RightCommandHotkey.keycode == 54 && RightCommandHotkey.deviceMask == 0x10, "Right ⌘ keycode and device bit")
+check(RightCommandHotkey.isDown(flags: base | cmdFlag | rightBit), "Right ⌘ bit set: down")
+check(!RightCommandHotkey.isDown(flags: base | cmdFlag | leftBit), "only Left ⌘ down: Right ⌘ is up although Command is on")
+check(!RightCommandHotkey.isDown(flags: base), "nothing down")
+let onlyRight = runHotkey([(rightCmd, base | cmdFlag | rightBit), (rightCmd, base)])
+check(onlyRight.edges == [.press, .release] && !onlyRight.held, "Right ⌘ alone: press, then release")
+let leftHeldRightReleasedFirst = runHotkey([
+    (rightCmd, base | cmdFlag | rightBit),            // Right ⌘ down
+    (leftCmd, base | cmdFlag | rightBit | leftBit),   // Left ⌘ down too
+    (rightCmd, base | cmdFlag | leftBit),             // Right ⌘ up, Left still down
+])
+check(leftHeldRightReleasedFirst.edges == [.press, .release] && !leftHeldRightReleasedFirst.held,
+      "Right ⌘ then Left ⌘, Right released first: the release is seen while Command stays on")
+let leftReleasedFirst = runHotkey([
+    (rightCmd, base | cmdFlag | rightBit),
+    (leftCmd, base | cmdFlag | rightBit | leftBit),
+    (leftCmd, base | cmdFlag | rightBit),             // Left ⌘ up: Right still held
+])
+check(leftReleasedFirst.edges == [.press] && leftReleasedFirst.held, "Left ⌘ released first: Right ⌘ still held")
+let leftThenRight = runHotkey([
+    (leftCmd, base | cmdFlag | leftBit),              // Left ⌘ down first
+    (rightCmd, base | cmdFlag | leftBit | rightBit),  // Right ⌘ down
+    (rightCmd, base | cmdFlag | leftBit),             // Right ⌘ up, Left still down
+    (leftCmd, base),                                  // Left ⌘ up
+])
+check(leftThenRight.edges == [.press, .release] && !leftThenRight.held,
+      "Left ⌘ held, Right ⌘ pressed and released: one press, one release")
+let leftThenRightLeftUpFirst = runHotkey([
+    (leftCmd, base | cmdFlag | leftBit),
+    (rightCmd, base | cmdFlag | leftBit | rightBit),
+    (leftCmd, base | cmdFlag | rightBit),             // Left ⌘ up first
+    (rightCmd, base),                                 // then Right ⌘ up
+])
+check(leftThenRightLeftUpFirst.edges == [.press, .release] && !leftThenRightLeftUpFirst.held,
+      "Left ⌘ held, Right ⌘ pressed, Left released first: release comes with Right ⌘'s own release")
+check(runHotkey([(leftCmd, base | cmdFlag | leftBit), (leftCmd, base)]).edges.isEmpty, "Left ⌘ alone: nothing")
+check(runHotkey([(shiftKey, base | 0x20000 | 0x02), (rightCmd, base | 0x20000 | 0x02 | cmdFlag | rightBit),
+                 (shiftKey, base | cmdFlag | rightBit), (rightCmd, base)]).edges == [.press, .release],
+      "Shift around a Right ⌘ press: Shift's events change nothing")
+check(RightCommandHotkey.edge(keycode: shiftKey, flags: base | 0x20000 | 0x02 | cmdFlag | rightBit, held: false) == nil
+      && RightCommandHotkey.edge(keycode: leftCmd, flags: base | cmdFlag | leftBit, held: true) == nil,
+      "only Right ⌘'s own events press or release (Right ⌘ already down when the tap started, then Shift: no press)")
+check(RightCommandHotkey.edge(keycode: rightCmd, flags: base | cmdFlag | rightBit, held: true) == nil,
+      "a repeated down while held: no second press")
+check(RightCommandHotkey.edge(keycode: rightCmd, flags: base | cmdFlag | leftBit, held: false) == nil,
+      "an up while not held: no release")
+
+print("\(checks - failures)/\(checks) checks passed")
+exit(failures == 0 ? 0 : 1)

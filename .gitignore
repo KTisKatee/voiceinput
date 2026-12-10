@@ -1,0 +1,19 @@
+.venv/
+__pycache__/
+*.pyc
+VoiceInput.app/
+VoiceInput.iconset/
+models/
+.DS_Store
+native/.build/
+native/VoiceInput.app/
+.codex-logs/
+dist*/
+vendor/wheels-macos14/
+# Signing material must never be committed
+*.p12
+*.key
+cert/*.pem
+icon-candidates/
+sound-candidates/
+mockups/

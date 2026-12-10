@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- Hardened Runtime microphone capture. Confirm in a Developer ID build
+         by recording with this entitlement, then removing it in a test build. -->
+    <key>com.apple.security.device.audio-input</key><true/>
+    <!-- MLX/Metal may JIT kernels. Keep until a Developer ID build completes
+         real transcription with this removed. -->
+    <key>com.apple.security.cs.allow-jit</key><true/>
+    <!-- Python native extensions may use writable executable pages. Keep
+         until real transcription passes with this removed separately. -->
+    <key>com.apple.security.cs.allow-unsigned-executable-memory</key><true/>
+    <!-- Bundled .so files are signed by the same identity, so this may be
+         removable. Validate by removing it in a notarized test build and
+         loading every extension plus a real Qwen3-ASR transcription. -->
+    <key>com.apple.security.cs.disable-library-validation</key><true/>
+</dict>
+</plist>

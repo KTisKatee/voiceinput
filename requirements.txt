@@ -1,0 +1,8 @@
+# Direct dependencies, at the versions the release build was made and tested with.
+# requirements.lock pins these plus every indirect dependency, with hashes;
+# install from the lock and regenerate it (command in its header) after editing.
+mlx-audio==0.6.10
+numpy==2.5.5
+# Only for icon/make_icon.py (renders the app icon); not bundled into the app.
+pyobjc-framework-Cocoa==13.1
+pytest==9.2.0
