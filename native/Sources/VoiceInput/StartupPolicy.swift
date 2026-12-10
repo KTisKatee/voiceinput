@@ -460,24 +460,26 @@ enum PermissionGuide {
 }
 
 /// The start cue of a Right ⌘ press. Recording starts at the press, so no
-/// words are lost, but the cue waits until the press can no longer be a tap:
-/// a press released within tapMax is a tap, maybe the first half of a
-/// double-tap, which plays only the lock cue. A tap on its own plays nothing.
+/// words are lost, and the cue waits a short cueDelay (shorter than tapMax):
+/// a press released before then plays nothing, so a quick tap or the first
+/// press of a double-tap stays silent. A press released between cueDelay and
+/// tapMax is still a tap but has already played the cue; if it turns into a
+/// double-tap, the lock cue cuts the start cue off.
 enum StartCue {
-    /// How long the cue waits: until tapMax after the press, when a press
-    /// still held stops being a tap. `elapsed` is the time already gone since
-    /// the press (a slow audio engine start), so the cue is not late by it.
-    static func delay(tapMax: TimeInterval, elapsed: TimeInterval = 0) -> TimeInterval {
-        max(0, tapMax - elapsed)
+    /// How long the cue waits: cueDelay after the press. `elapsed` is the
+    /// time already gone since the press (a slow audio engine start), so the
+    /// cue is not late by it.
+    static func delay(cueDelay: TimeInterval, elapsed: TimeInterval = 0) -> TimeInterval {
+        max(0, cueDelay - elapsed)
     }
 
     /// A press released after heldFor is a tap (no stop cue, audio dropped).
     static func isTap(heldFor: TimeInterval, tapMax: TimeInterval) -> Bool { heldFor < tapMax }
 
     /// When the delay ends: play the cue only if the same press is still
-    /// held and so is not a tap. Released by then: no cue.
-    static func plays(stillHeld: Bool, heldFor: TimeInterval, tapMax: TimeInterval) -> Bool {
-        stillHeld && !isTap(heldFor: heldFor, tapMax: tapMax)
+    /// held and has been held for cueDelay. Released by then: no cue.
+    static func plays(stillHeld: Bool, heldFor: TimeInterval, cueDelay: TimeInterval) -> Bool {
+        stillHeld && heldFor >= cueDelay
     }
 }
 

@@ -525,33 +525,35 @@ let tinyLeft: CGFloat = tiny.origin.x
 check(squeezed.bottom.y == tiny.origin.y, "too small a screen: the download window keeps the bottom edge")
 check(squeezed.bottom.x >= tinyLeft && squeezed.top.x >= tinyLeft, "too small a screen: nothing goes off the left")
 
-// The start cue of a Right ⌘ press waits tapMax (the app uses 0.35 s): a
-// press released sooner is a tap, maybe the first half of a double-tap, and
-// plays no start cue; a double-tap plays only the lock cue.
+// The start cue of a Right ⌘ press waits cueDelay (the app uses 0.15 s),
+// shorter than tapMax (0.35 s), which still alone decides tap vs push-to-talk.
 let tapMax = 0.35
-check(StartCue.delay(tapMax: tapMax) == tapMax, "the cue waits exactly as long as a tap can last")
+let cueDelay = 0.15
+check(StartCue.delay(cueDelay: cueDelay) == cueDelay, "the cue waits cueDelay, not tapMax")
 check(StartCue.isTap(heldFor: 0.1, tapMax: tapMax), "0.1 s: a tap")
+check(StartCue.isTap(heldFor: 0.2, tapMax: tapMax), "0.2 s (past cueDelay): still a tap")
 check(StartCue.isTap(heldFor: 0.349, tapMax: tapMax), "just under tapMax: a tap")
 check(!StartCue.isTap(heldFor: 0.35, tapMax: tapMax), "tapMax: push-to-talk")
 check(!StartCue.isTap(heldFor: 2, tapMax: tapMax), "2 s: push-to-talk")
-check(StartCue.plays(stillHeld: true, heldFor: 0.35, tapMax: tapMax), "still held when the delay ends: start cue")
-check(StartCue.plays(stillHeld: true, heldFor: 0.6, tapMax: tapMax), "still held, timer late: start cue")
-check(!StartCue.plays(stillHeld: false, heldFor: 0.35, tapMax: tapMax),
-      "released before the delay ended (a tap, or the first press of a double-tap): no start cue")
-check(!StartCue.plays(stillHeld: true, heldFor: 0.2, tapMax: tapMax), "never before tapMax")
+check(StartCue.plays(stillHeld: true, heldFor: 0.15, cueDelay: cueDelay), "still held when the delay ends: start cue")
+check(StartCue.plays(stillHeld: true, heldFor: 0.6, cueDelay: cueDelay), "still held, timer late: start cue")
+check(!StartCue.plays(stillHeld: false, heldFor: 0.15, cueDelay: cueDelay),
+      "released before the delay ended (a quick tap, or the first press of a double-tap): no start cue")
+check(!StartCue.plays(stillHeld: true, heldFor: 0.1, cueDelay: cueDelay), "never before cueDelay")
 for hold in stride(from: 0.0, through: 1.0, by: 0.05) {
-    // A press gets a start cue exactly when its release is not a tap: so
-    // a tap never plays a start cue and push-to-talk always does.
-    check(StartCue.plays(stillHeld: true, heldFor: hold, tapMax: tapMax) == !StartCue.isTap(heldFor: hold, tapMax: tapMax),
-          "start cue iff not a tap (\(hold) s)")
+    // Every push-to-talk (not a tap) has passed cueDelay, so it gets the cue.
+    if !StartCue.isTap(heldFor: hold, tapMax: tapMax) {
+        check(StartCue.plays(stillHeld: true, heldFor: hold, cueDelay: cueDelay),
+              "push-to-talk always plays the start cue (\(hold) s)")
+    }
 }
 
-// The engine may start slowly: the cue waits only what is left of tapMax
+// The engine may start slowly: the cue waits only what is left of cueDelay
 // after the press, never a negative time.
-check(StartCue.delay(tapMax: tapMax, elapsed: 0) == tapMax, "fast engine start: the cue waits tapMax")
-check(abs(StartCue.delay(tapMax: tapMax, elapsed: 0.2) - 0.15) < 1e-9, "engine took 0.2 s: the cue waits the other 0.15 s")
-check(StartCue.delay(tapMax: tapMax, elapsed: 0.35) == 0, "engine took tapMax: the cue is due now")
-check(StartCue.delay(tapMax: tapMax, elapsed: 1.2) == 0, "engine took longer than tapMax: due now, not negative")
+check(StartCue.delay(cueDelay: cueDelay, elapsed: 0) == cueDelay, "fast engine start: the cue waits cueDelay")
+check(abs(StartCue.delay(cueDelay: cueDelay, elapsed: 0.1) - 0.05) < 1e-9, "engine took 0.1 s: the cue waits the other 0.05 s")
+check(StartCue.delay(cueDelay: cueDelay, elapsed: 0.15) == 0, "engine took cueDelay: the cue is due now")
+check(StartCue.delay(cueDelay: cueDelay, elapsed: 1.2) == 0, "engine took longer than cueDelay: due now, not negative")
 
 // Right ⌘ push-to-talk follows Right ⌘'s own device bit (0x10), not the
 // Command flag that either ⌘ sets. Raw flags as macOS sends them:

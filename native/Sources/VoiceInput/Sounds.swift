@@ -10,16 +10,16 @@ enum Sounds {
     private static let lockSound = load("lock")
 
     static func start() { play(startSound) }
-    /// End of push-to-talk. The start cue now plays tapMax after the press
+    /// End of push-to-talk. The start cue plays startCueDelay after the press
     /// (StartCue), so on a short hold it may still be playing: cut it off
     /// (and the lock cue too, so two cues never overlap).
     static func stop() {
         cutOffStartAndLock()
         play(stopSound)
     }
-    /// Double-tap confirmed long dictation: the only cue of a double-tap
-    /// (its presses are taps, which play no start cue; see StartCue). A start
-    /// cue still playing is cut off anyway.
+    /// Double-tap confirmed long dictation. A quick double-tap plays no start
+    /// cue; a first press held past startCueDelay has played one (StartCue),
+    /// so a start cue still playing is cut off first.
     static func lock() {
         startSound?.stop()
         play(lockSound)

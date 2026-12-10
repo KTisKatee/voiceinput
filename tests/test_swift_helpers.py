@@ -30,3 +30,16 @@ def test_recordings_helpers(tmp_path):
     run = subprocess.run([str(binary), str(work)], capture_output=True, text=True)
     assert run.returncode == 0, run.stdout + run.stderr
     assert "checks passed" in run.stdout
+
+
+def test_start_cue_timing_wiring():
+    """The start cue waits Tuning.startCueDelay (0.15 s); tap/double-tap
+    still use tapMax (0.35 s) and doubleTapWindow (0.4 s)."""
+    import re
+    src = (NATIVE / "Sources/VoiceInput/main.swift").read_text()
+    assert re.search(r"static let startCueDelay = 0\.15\b", src)
+    assert re.search(r"static let tapMax = 0\.35\b", src)
+    assert re.search(r"static let doubleTapWindow = 0\.4\b", src)
+    assert "StartCue.delay(cueDelay: Tuning.startCueDelay," in src
+    assert "cueDelay: Tuning.startCueDelay) {" in src
+    assert "StartCue.isTap(heldFor: hold, tapMax: Tuning.tapMax)" in src

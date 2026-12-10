@@ -113,6 +113,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // Long-dictation tuning — every threshold in one place (spec: Thresholds).
     private enum Tuning {
         static let tapMax = 0.35            // wall-clock press < this = tap
+        static let startCueDelay = 0.15     // start cue if still held this long
         static let doubleTapWindow = 0.4    // second press within this of tap end
         static let sessionTimeout: TimeInterval = 30 * 60
         static let finalizePerSegment: TimeInterval = 30
@@ -130,8 +131,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastTapEnd: Date?
     private var suppressNextRelease = false
     private var graceTimer: Timer?
-    // The start cue of a push-to-talk press, played tapMax after the press
-    // if it is still held (StartCue).
+    // The start cue of a push-to-talk press, played startCueDelay after the
+    // press if it is still held (StartCue).
     private var startCueTimer: Timer?
     private var sessionTimer: Timer?
     private var finalizeTimer: Timer?
@@ -1302,7 +1303,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if StartCue.isTap(heldFor: hold, tapMax: Tuning.tapMax) {
             // Tap: discard audio but keep the engine hot for the double-tap
             // window (an engine restart would swallow the lock session's first
-            // words). No sound on the tap path: the start cue had not played.
+            // words). No stop cue on the tap path; a tap held past
+            // startCueDelay has already played the start cue (StartCue).
             recorder.discardKeepRunning()
             showIdleIconIfIdle()
             lastTapEnd = Date()
@@ -1319,9 +1321,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     // Capture first, cue after: the engine starts at the press so the first
-    // words aren't cut off. The start cue waits until the press is no longer
-    // a tap (StartCue): the first press of a double-tap plays nothing, the
-    // second only the lock cue.
+    // words aren't cut off. The start cue waits startCueDelay (StartCue): a
+    // quick first press of a double-tap plays nothing, the second only the
+    // lock cue.
     private func startPTT() {
         // A live grace engine may still be running from a recent tap; reuse it.
         graceTimer?.invalidate(); graceTimer = nil
@@ -1338,14 +1340,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         mode = .ptt(pressedAt: pressedAt)
         setIcon("recording")
         startCueTimer?.invalidate()
-        let cueDelay = StartCue.delay(tapMax: Tuning.tapMax, elapsed: Date().timeIntervalSince(pressedAt))
+        let cueDelay = StartCue.delay(cueDelay: Tuning.startCueDelay, elapsed: Date().timeIntervalSince(pressedAt))
         let timer = Timer(timeInterval: cueDelay, repeats: false) { [weak self] _ in
             guard let self else { return }
             self.startCueTimer = nil
             var stillHeld = false
             if case .ptt(let current) = self.mode, current == pressedAt { stillHeld = true }
             if StartCue.plays(stillHeld: stillHeld, heldFor: Date().timeIntervalSince(pressedAt),
-                              tapMax: Tuning.tapMax) {
+                              cueDelay: Tuning.startCueDelay) {
                 Sounds.start()
             }
         }
