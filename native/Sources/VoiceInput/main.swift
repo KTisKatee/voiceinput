@@ -134,11 +134,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         static let finalizePerSegment: TimeInterval = 30
         static let finalizeCap: TimeInterval = 120
         static let abortDebounce: TimeInterval = 1.0
+        // A mic start not answered by then fails the press (MicStart).
+        static let micStartTimeout: TimeInterval = 2.0
     }
 
     private enum Mode {
         case idle
         case ptt(pressedAt: Date)
+        // The second press of a double-tap came while the engine was still
+        // starting: long dictation begins when the start answers.
+        case lockStarting
         case locked
         case finalizing(startedAt: Date)
     }
@@ -146,6 +151,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastTapEnd: Date?
     private var suppressNextRelease = false
     private var graceTimer: Timer?
+    // The capture engine's state; its work runs on Recorder's audio queue.
+    private var micEngine = MicStart()
+    // Fires if the latest mic start takes longer than Tuning.micStartTimeout.
+    private var micWatchdog: Timer?
+    // The same for each stop that takes a recording, by MicStart token.
+    private var micStopWatchdogs: [Int: Timer] = [:]
+    // The stop taking the trailing segment of the session being finalized;
+    // the session waits for it before it can finish.
+    private var trailingStop: Int?
     // The start cue of a push-to-talk press, played startCueDelay after the
     // press if it is still held (StartCue).
     private var startCueTimer: Timer?
@@ -177,7 +191,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var isSessionActive: Bool {
         switch mode {
         case .locked, .finalizing: return true
-        case .idle, .ptt: return false
+        case .idle, .ptt, .lockStarting: return false
         }
     }
 
@@ -233,6 +247,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         micMenu.delegate = self
         menu.addItem(micRoot)
         buildMicMenu()
+        refreshMicDevices()
         // Model choice only applies to the standalone app, which manages its
         // own model files. The development build uses the checkout's models/.
         let standalone = DaemonResources.resolve(resourcePath: Bundle.main.resourcePath, projectDir: projectDir).appDirectory != nil
@@ -402,7 +417,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let wav = self.segmentWavs.removeValue(forKey: id) {
                 try? FileManager.default.removeItem(atPath: wav)
             }
-            if case .finalizing = self.mode, self.pendingIds.isEmpty {
+            if case .finalizing = self.mode, self.pendingIds.isEmpty, self.trailingStop == nil {
                 self.finishFinalize(reason: nil)
             }
         }
@@ -761,10 +776,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                            Double(bytes) / 1_000_000_000)
     }
 
-    /// A request sent to a daemon and not answered yet. Switching would stop
-    /// that daemon, so its result could be lost.
+    /// A request sent to a daemon and not answered yet, or a recording still
+    /// being taken to be sent. Switching would stop that daemon, so its
+    /// result could be lost.
     private var hasPendingTranscriptions: Bool {
-        daemon.hasPendingRequests || retiredDaemons.contains { $0.hasPendingRequests }
+        daemon.hasPendingRequests || retiredDaemons.contains { $0.hasPendingRequests } || micEngine.stopsPending
     }
 
     @objc private func selectModel(_ sender: NSMenuItem) {
@@ -895,7 +911,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Monitoring turned on by the user) the hotkey and recording still
         // work, but the text only reaches the clipboard.
         let blocked = !missingPermissions.isEmpty
-        readyItem.title = tapNeedsRestart && ready ? L10n.text(.tapFailed) :
+        readyItem.title = micEngine.isWedged ? L10n.text(.micNotResponding) :
+            tapNeedsRestart && ready ? L10n.text(.tapFailed) :
             (ready && blocked ? L10n.text(.useAfterAuthorization) : displayedStatus)
         // Clickable while downloading (reopens the window) and after a
         // failure or cancel (downloads again).
@@ -904,15 +921,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         readyItem.action = clickable ? #selector(statusLineClicked) : nil
         switch mode {
         case .locked: setIcon("locked")
-        case .ptt: setIcon("recording")
+        case .ptt, .lockStarting: setIcon("recording")
         case .finalizing: setIcon("working")
         case .idle:
-            // Push-to-talk requests still unanswered keep the "working" icon.
-            if foregroundDownloading || daemon.hasPendingRecordings ||
+            // Push-to-talk requests still unanswered (or still being taken)
+            // keep the "working" icon.
+            if foregroundDownloading || daemon.hasPendingRecordings || micEngine.stopsPending ||
                 displayedStatus == L10n.text(.loading) || displayedStatus == L10n.text(.checking) {
                 setIcon("working")
             } else {
-                setIcon(tapNeedsRestart || blocked && ready || !ready ? "error" : "idle")
+                setIcon(micEngine.isWedged || tapNeedsRestart || blocked && ready || !ready ? "error" : "idle")
             }
         }
     }
@@ -1092,7 +1110,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func relaunchIfPermissionsChanged(fresh: PermissionRelaunch.Abilities) {
         let stale = PermissionRelaunch.staleGrants(microphone: !missingPermissions.contains(.microphone),
                                                    hotkeyStuck: hotkeyStuck, fresh: fresh)
-        var recording = graceTimer != nil || recorder.isRunning
+        var recording = graceTimer != nil || micEngine.engineMayRun
         if case .idle = mode {} else { recording = true }
         let conditions = PermissionRelaunch.Conditions(
             staleGrants: stale, triedBefore: permissionsTriedBefore, recording: recording,
@@ -1291,6 +1309,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        // Ready by the time the Microphone submenu opens (hot-plugged mics).
+        if menu === statusItem.menu { refreshMicDevices() }
+    }
+
+    // A CoreAudio call stuck on the audio queue must not hold up quitting:
+    // a quick teardown gets a moment to finish, a stuck call does not.
+    func applicationWillTerminate(_ notification: Notification) {
+        if !recorder.waitForAudioQueue(timeout: 0.3) { _exit(0) }
     }
 
     private func handlePress() {
@@ -1310,6 +1336,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         case .ptt:
             break  // cannot re-press while held
+        case .lockStarting:
+            // Long dictation still waits for its mic (the Return tap is not
+            // in yet): this press cancels it. No session, no sound.
+            suppressNextRelease = true
+            mode = .idle
+            stopMic()
+            showIdleIconIfIdle()
         case .locked:
             suppressNextRelease = true  // consumed by the state machine: no tap bookkeeping
             beginFinalize(byEnter: false)
@@ -1339,7 +1372,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             lastTapEnd = Date()
             let timer = Timer(timeInterval: Tuning.doubleTapWindow, repeats: false) { [weak self] _ in
                 self?.graceTimer = nil
-                self?.recorder.stopAndDiscard()
+                self?.stopMic()
             }
             // .common: also while a menu is open.
             RunLoop.main.add(timer, forMode: .common)
@@ -1361,13 +1394,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // (device switch retries) must not shorten the hold, or a real
         // push-to-talk would be dropped as a tap.
         let pressedAt = Date()
-        if recorder.isRunning {
+        switch requestMic() {
+        case .failFast:
+            micStartFailed(notResponding: true, keyDown: true)
+            return
+        case .alreadyRunning, .join:
             recorder.discardKeepRunning()
-        } else {
-            guard recorder.start() else { setIcon("error"); Sounds.error(); return }
+        case .dispatch:
+            break
         }
         mode = .ptt(pressedAt: pressedAt)
         setIcon("recording")
+        // Still starting: the cue is scheduled when the start answers.
+        if micEngine.isRunning { scheduleStartCue(pressedAt: pressedAt) }
+    }
+
+    private func scheduleStartCue(pressedAt: Date) {
         startCueTimer?.invalidate()
         let cueDelay = StartCue.delay(cueDelay: Tuning.startCueDelay, elapsed: Date().timeIntervalSince(pressedAt))
         let timer = Timer(timeInterval: cueDelay, repeats: false) { [weak self] _ in
@@ -1385,25 +1427,214 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         startCueTimer = timer
     }
 
+    /// Ask for a running capture engine. A new start runs on the audio
+    /// queue under a watchdog, armed when it begins there; until then a
+    /// backstop from now (MicStart). Its answer comes to micAnswered.
+    private func requestMic() -> MicStart.StartAction {
+        let action = micEngine.requestStart()
+        if case .dispatch(let token) = action {
+            recorder.start(began: { [weak self] in
+                guard let self, self.micEngine.began(token: token) else { return }
+                self.armMicWatchdog(token: token, after: Tuning.micStartTimeout)
+            }, completion: { [weak self] ok in
+                self?.micAnswered(token: token, ok: ok)
+            })
+            armMicWatchdog(token: token, after: MicStart.queueBackstopFactor * Tuning.micStartTimeout)
+        }
+        return action
+    }
+
+    private func armMicWatchdog(token: Int, after interval: TimeInterval) {
+        micWatchdog?.invalidate()
+        let timer = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
+            self?.micTimedOut(token: token)
+        }
+        // .common: also while a menu is open.
+        RunLoop.main.add(timer, forMode: .common)
+        micWatchdog = timer
+    }
+
+    /// A press of the right Command key is down for the engine.
+    private var micKeyDown: Bool {
+        switch mode {
+        case .ptt, .lockStarting: return true
+        case .idle, .locked, .finalizing: return false
+        }
+    }
+
+    /// Nobody needs the engine any more: stop it on the audio queue.
+    private func stopMic() {
+        if micEngine.requestStop() { recorder.tearDown() }
+    }
+
+    private func micAnswered(token: Int, ok: Bool) {
+        switch micEngine.answered(token: token, ok: ok) {
+        case .ignore:
+            break
+        case .started:
+            micWatchdog?.invalidate(); micWatchdog = nil
+            switch mode {
+            case .ptt(let pressedAt): scheduleStartCue(pressedAt: pressedAt)
+            // The engine started for this lock entry: its audio so far is
+            // the session's first words.
+            case .lockStarting: beginLockedSession(keepCaptured: true)
+            // A tap released while starting: the engine stays hot for the
+            // double-tap window (graceTimer).
+            case .idle, .locked, .finalizing: break
+            }
+        case .failed:
+            micWatchdog?.invalidate(); micWatchdog = nil
+            micStartFailed(notResponding: false, keyDown: micKeyDown)
+        case .recovered(let tearDown):
+            NSLog("VoiceInput: the stuck mic start returned; recorder idle again")
+            if tearDown { recorder.tearDown() }
+            updateDisplayedStatus()
+        }
+    }
+
+    private func micTimedOut(token: Int) {
+        guard case .notResponding(let waiter) = micEngine.timedOut(token: token, keyDown: micKeyDown) else { return }
+        micWatchdog = nil
+        NSLog("VoiceInput: mic start did not answer in time; failing presses until it returns")
+        switch waiter {
+        case .heldPress: micStartFailed(notResponding: true, keyDown: true)
+        // No key is down: no sound, but no double-tap on a dead engine.
+        case .releasedTap: micStartFailed(notResponding: true, keyDown: false)
+        // The press already ended: only the message and the error icon.
+        case .nobody: updateDisplayedStatus()
+        }
+    }
+
+    /// The press's mic did not start: end it like a failed start always
+    /// did (error icon, and the error sound while the key is still down;
+    /// no recording state left behind). Stuck in CoreAudio: the menu's
+    /// first line says so (updateDisplayedStatus).
+    private func micStartFailed(notResponding: Bool, keyDown: Bool) {
+        startCueTimer?.invalidate(); startCueTimer = nil
+        switch mode {
+        case .ptt, .lockStarting: mode = .idle
+        case .idle, .locked, .finalizing: break
+        }
+        // The failed press is not a tap: no double-tap after it.
+        graceTimer?.invalidate(); graceTimer = nil
+        lastTapEnd = nil
+        if notResponding { updateDisplayedStatus() }
+        setIcon("error")
+        if keyDown { Sounds.error() }
+    }
+
     private func stopPTT() {
         setIcon("working")
         Sounds.stop()
-        guard let (path, duration) = recorder.stop() else { showIdleIconIfIdle(); return }
+        // The recording is taken once the engine has stopped, so a buffer
+        // the tap is converting at the release (the last word) is in;
+        // transcription starts when it arrives.
+        switch micEngine.requestStopAndTake() {
+        case .takeNow:
+            transcribeRecording(recorder.takeRecording(stop: nil).recording)
+        case .dispatch(let token):
+            recorder.stopAndTakeRecording(stop: token, began: { [weak self] in
+                self?.micStopBegan(token: token, purpose: .pushToTalk)
+            }, completion: { [weak self] recording in
+                guard let self else { return }
+                if self.micStopAnswered(token: token) {
+                    self.transcribeRecording(recording)
+                } else if let (path, _) = recording {
+                    PTTRecordings.remove(path)
+                }
+            })
+            armMicStopWatchdog(token: token, purpose: .pushToTalk,
+                               after: MicStart.queueBackstopFactor * Tuning.micStartTimeout)
+        }
+    }
+
+    private func transcribeRecording(_ recording: (String, Double)?) {
+        guard let (path, duration) = recording else { showIdleIconIfIdle(); return }
         guard duration >= minDuration else { PTTRecordings.remove(path); showIdleIconIfIdle(); return }
         if !daemon.transcribe(wavPath: path, language: language) { showIdleIconIfIdle() }
     }
 
+    /// What a stop that takes the audio ends.
+    private enum MicStopPurpose { case pushToTalk, trailingSegment }
+
+    /// A stop gets a watchdog like a start: a backstop from the dispatch,
+    /// replaced by Tuning.micStartTimeout once the stop begins on the audio
+    /// queue (micStopBegan).
+    private func armMicStopWatchdog(token: Int, purpose: MicStopPurpose, after interval: TimeInterval) {
+        micStopWatchdogs[token]?.invalidate()
+        let timer = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
+            self?.micStopTimedOut(token: token, purpose: purpose)
+        }
+        // .common: also while a menu is open.
+        RunLoop.main.add(timer, forMode: .common)
+        micStopWatchdogs[token] = timer
+    }
+
+    private func micStopBegan(token: Int, purpose: MicStopPurpose) {
+        guard micEngine.stopPending(token: token) else { return }
+        armMicStopWatchdog(token: token, purpose: purpose, after: Tuning.micStartTimeout)
+    }
+
+    /// Stop `token` came back with its audio. True: that audio is the
+    /// recording. False: drop it (the fallback went on without it).
+    private func micStopAnswered(token: Int) -> Bool {
+        micStopWatchdogs.removeValue(forKey: token)?.invalidate()
+        switch micEngine.stopAnswered(token: token) {
+        case .deliver:
+            return true
+        case .late:
+            NSLog("VoiceInput: the stuck mic stop returned; its audio was already taken")
+            updateDisplayedStatus()
+            return false
+        case .ignore:
+            return false
+        }
+    }
+
+    /// Stop `token` did not come back in time. Unless it already took the
+    /// audio (then its answer is on the way), take what was captured so far
+    /// here and go on with it; presses fail fast until the stop returns,
+    /// with the message and icon of a stuck start (MicStart).
+    private func micStopTimedOut(token: Int, purpose: MicStopPurpose) {
+        micStopWatchdogs[token] = nil
+        guard micEngine.stopPending(token: token) else { return }
+        switch purpose {
+        case .pushToTalk:
+            let (taken, recording) = recorder.takeRecording(stop: token)
+            guard micEngine.stopTimedOut(token: token, tookOver: taken) == .fellBack else { return }
+            NSLog("VoiceInput: mic stop did not answer in time; using the audio captured so far")
+            transcribeRecording(recording)
+        case .trailingSegment:
+            let (taken, trailing) = recorder.exitLocked(stop: token)
+            guard micEngine.stopTimedOut(token: token, tookOver: taken) == .fellBack else { return }
+            NSLog("VoiceInput: mic stop did not answer in time; using the audio captured so far")
+            trailingTaken(trailing, stop: token)
+        }
+        updateDisplayedStatus()
+    }
+
     private func enterLockedMode() {
-        let engineLive = recorder.isRunning || recorder.start()
-        guard engineLive, recorder.enterLocked(onSegmentCut: { [weak self] path in
-            self?.sendSegment(path)
-        }) else {
-            // Never a "locked but not recording" zombie state.
-            mode = .idle
-            setIcon("error")
-            Sounds.error()
+        switch requestMic() {
+        case .alreadyRunning: break
+        case .dispatch, .join:
+            // Never a "locked but not recording" zombie state: locked only
+            // once the engine runs (micAnswered), idle if it fails.
+            mode = .lockStarting
+            setIcon("recording")
+            return
+        case .failFast:
+            micStartFailed(notResponding: true, keyDown: true)
             return
         }
+        // The engine ran since the tap: what it holds is the tap's grace
+        // audio, not the session's.
+        beginLockedSession(keepCaptured: false)
+    }
+
+    private func beginLockedSession(keepCaptured: Bool) {
+        recorder.enterLocked(keepCaptured: keepCaptured, onSegmentCut: { [weak self] path in
+            self?.sendSegment(path)
+        })
         mode = .locked
         sentOrder.removeAll(); pendingIds.removeAll()
         segmentTexts.removeAll(); segmentWavs.removeAll()
@@ -1514,10 +1745,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setIcon("working")
         setStatus(.finishing)
         Sounds.finish()
+        // The trailing segment is taken once the engine has stopped, so the
+        // last words are in (as for push-to-talk); the session waits for it.
+        switch micEngine.requestStopAndTake() {
+        case .takeNow:
+            trailingTaken(recorder.exitLocked(stop: nil).trailing, stop: nil)
+        case .dispatch(let token):
+            trailingStop = token
+            recorder.stopAndExitLocked(stop: token, began: { [weak self] in
+                self?.micStopBegan(token: token, purpose: .trailingSegment)
+            }, completion: { [weak self] trailing in
+                guard let self, self.micStopAnswered(token: token) else { return }
+                self.trailingTaken(trailing, stop: token)
+            })
+            armMicStopWatchdog(token: token, purpose: .trailingSegment,
+                               after: MicStart.queueBackstopFactor * Tuning.micStartTimeout)
+        }
+    }
+
+    /// The trailing segment was taken (nil: it held no speech) by `stop`
+    /// (nil: on the main thread, no engine ran). Dropped if the session it
+    /// ends is over already (aborted, daemon exited); the WAV stays.
+    private func trailingTaken(_ trailing: String?, stop: Int?) {
+        guard case .finalizing = mode, stop == trailingStop else {
+            if let trailing { NSLog("VoiceInput: dropped trailing segment taken after session end; WAV kept: %@", trailing) }
+            return
+        }
+        trailingStop = nil
         // Drain any in-flight VAD cut first so it gets its id before the
         // trailing segment (otherwise the last sentence is dropped or reordered).
         recorder.flushPendingCuts()
-        if let trailing = recorder.exitLocked() { sendSegment(trailing) }
+        if let trailing { sendSegment(trailing) }
         if pendingIds.isEmpty {
             finishFinalize(reason: nil)
         } else {
@@ -1536,6 +1794,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func finishFinalize(reason: String?) {
         guard case .finalizing = mode else { return }
         finalizeTimer?.invalidate(); finalizeTimer = nil
+        // Still waiting for the trailing segment (aborted): it is dropped
+        // when it comes (trailingTaken).
+        trailingStop = nil
         mode = .idle
         if let reason = reason, !pendingIds.isEmpty {
             let kept = pendingIds.sorted().map { "\($0): \(segmentWavs[$0] ?? "?")" }
@@ -1665,7 +1926,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self] in
             guard let self, self.statusItem.button?.title == label else { return }
             switch self.mode {
-            case .ptt: self.setIcon("recording")
+            case .ptt, .lockStarting: self.setIcon("recording")
             case .locked: self.setIcon("locked")
             case .finalizing: self.setIcon("working")
             case .idle: self.updateDisplayedStatus()
@@ -1706,8 +1967,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         builtIn.representedObject = nil
         builtIn.state = recorder.selectedDeviceID == nil ? .on : .off
         micMenu.addItem(builtIn)
-        let builtInID = Recorder.builtInMicDeviceID()
-        for device in Recorder.inputDevices() where device.id != builtInID {
+        // The list read last (refreshMicDevices), never CoreAudio here: a
+        // wedged CoreAudio must not freeze opening the menu.
+        let builtInID = recorder.menuBuiltInID
+        for device in recorder.menuInputDevices where device.id != builtInID {
             let item = NSMenuItem(title: device.name, action: #selector(selectMic), keyEquivalent: "")
             item.target = self
             item.representedObject = NSNumber(value: device.id)
@@ -1716,7 +1979,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    // Refresh the device list when the submenu opens (catches hot-plugged mics).
+    // Read the input devices off the main thread, then rebuild the submenu
+    // (also while it is open).
+    private func refreshMicDevices() {
+        recorder.refreshMenuInputDevices { [weak self] in self?.buildMicMenu() }
+    }
+
+    // Rebuild the submenu from the last device list when it opens.
     func menuNeedsUpdate(_ menu: NSMenu) {
         if menu === micMenu { buildMicMenu() }
         if menu === modelMenu { buildModelMenu() }

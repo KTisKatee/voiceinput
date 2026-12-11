@@ -4,11 +4,28 @@ import CoreAudio
 /// Captures the mic via AVAudioEngine, downsamples to 16 kHz mono, and writes a
 /// 16-bit PCM WAV. The engine owns the mic, so the TCC "Microphone" grant lands
 /// on this app, not on Python.
+///
+/// Every CoreAudio and AVAudioEngine call runs on `audioQueue`, never on the
+/// main thread: CoreAudio can leave such a call unanswered for minutes (seen:
+/// AVAudioEngine.inputNode stuck in GetHWFormat with a virtual input device
+/// selected), and on the main thread that froze the menu and Quit. The main
+/// thread asks for work with start/tearDown/stopAndTake… and decides with
+/// MicStart.
 final class Recorder {
-    private var engine = AVAudioEngine()
+    // Audio queue only.
+    private var engine: AVAudioEngine?
+    private var tappedInput: AVAudioInputNode?
+    private let audioQueue = DispatchQueue(label: "voiceinput.audio", qos: .userInitiated)
+    /// Guards `samples`, `converter`, `takenStop` and the locked-mode state
+    /// below; the tap thread appends under it.
     private let queue = DispatchQueue(label: "voiceinput.recorder")
     private var samples: [Float] = []
     private var converter: AVAudioConverter?
+    /// The newest stop (MicStart token) whose audio was taken, by the stop
+    /// itself on the audio queue or by the main thread when it did not come
+    /// back in time: whichever comes first gets it. Stops run in token order
+    /// (serial queue) and time out in that order, so one number is enough.
+    private var takenStop = 0
     private let recordFormat = AVAudioFormat(
         commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false)!
 
@@ -16,6 +33,29 @@ final class Recorder {
     /// default, re-applied on every launch). Set from the menu to override for the
     /// session.
     var selectedDeviceID: AudioDeviceID?
+
+    /// Audio-queue jobs asked for and not finished yet (main thread only).
+    private var outstanding = 0
+    /// Work is on the audio queue, maybe stuck in CoreAudio.
+    var audioBusy: Bool { outstanding > 0 }
+
+    /// Fault injection, to reproduce a wedged CoreAudio start in the real
+    /// app: with VOICEINPUT_FAULT_START_HANG_SECONDS=N in the environment,
+    /// every start sleeps N seconds on the audio queue before it touches the
+    /// engine (or the default input device). Unset: nothing happens.
+    private static let faultStartHangSeconds: Double? = {
+        guard let value = ProcessInfo.processInfo.environment["VOICEINPUT_FAULT_START_HANG_SECONDS"],
+              let seconds = Double(value), seconds > 0 else { return nil }
+        return seconds
+    }()
+
+    /// Input devices for the Microphone menu (main thread only), read on
+    /// `deviceQueue` so a wedged CoreAudio cannot freeze opening the menu.
+    /// Until the first read lands, only the built-in line shows.
+    private(set) var menuInputDevices: [(id: AudioDeviceID, name: String)] = []
+    private(set) var menuBuiltInID: AudioDeviceID?
+    private let deviceQueue = DispatchQueue(label: "voiceinput.devices", qos: .userInitiated)
+    private var deviceReadRunning = false
 
     // MARK: - Locked-mode segmentation (long dictation)
 
@@ -51,25 +91,18 @@ final class Recorder {
     private let cutLock = NSLock()
     private var pendingCutPaths: [String] = []
 
-    var isRunning: Bool { engine.isRunning }
-
     /// Tap release inside the double-tap window: drop the tap's audio but keep
     /// the engine capturing so a lock entry needs no engine restart.
     func discardKeepRunning() {
         queue.sync { samples.removeAll(keepingCapacity: true) }
     }
 
-    /// Double-tap window expired without a second press.
-    func stopAndDiscard() {
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
-        converter = nil
-        queue.sync { samples.removeAll(keepingCapacity: false) }
-    }
-
-    /// Begin locked-mode segmentation on the already-running engine.
-    func enterLocked(onSegmentCut: @escaping (String) -> Void) -> Bool {
-        guard engine.isRunning else { return false }
+    /// Begin locked-mode segmentation on the already-running engine (the
+    /// caller knows it runs: MicStart). `keepCaptured`: the engine started
+    /// for this lock entry, so the audio it captured until now is the
+    /// session's first words: keep it as the start of the first segment.
+    /// Otherwise it is the grace audio after a tap and is discarded.
+    func enterLocked(keepCaptured: Bool, onSegmentCut: @escaping (String) -> Void) {
         queue.sync {
             self.onSegmentCut = onSegmentCut
             self.sessionId = String(UInt32.random(in: 0..<UInt32.max), radix: 36)
@@ -81,20 +114,31 @@ final class Recorder {
             self.pendingVAD.removeAll()
             self.frameEnergies.removeAll()
             self.recentFrameRMS.removeAll()
-            self.samples.removeAll(keepingCapacity: true)  // pre-lock grace audio is discarded
             self.locked = true
             self.cutLock.lock()
             self.pendingCutPaths.removeAll()  // straggler from an aborted session: drop (WAV stays on disk)
             self.cutLock.unlock()
+            if keepCaptured {
+                // Engine spin-up silence goes first (seedFloor skips it too):
+                // an all-zero frame would drop the floor to the default seed.
+                let firstLive = self.samples.firstIndex(where: { $0 != 0 }) ?? self.samples.endIndex
+                self.samples.removeFirst(firstLive)
+                // The rest is classified like audio captured after the lock:
+                // the floor seeded from it above, its frames counted for
+                // speech and the segment cap, offsets into `samples` as usual.
+                self.processVAD(self.samples)
+            } else {
+                self.samples.removeAll(keepingCapacity: true)  // pre-lock grace audio is discarded
+            }
         }
-        return true
     }
 
     /// Drain in-flight segment cuts: wait for pending WAV writes to finish, then
     /// deliver any not-yet-delivered `onSegmentCut` callbacks synchronously on the
     /// caller's thread. Must be called on the main thread (callback delivery
-    /// contract) BEFORE exitLocked, so late cuts get their ids ahead of the
-    /// trailing segment. Delivery stays exactly-once: whichever of this drain or
+    /// contract) after the session ended (stopAndExitLocked, exitLocked: no
+    /// cut comes after that) and BEFORE its trailing segment is sent, so late
+    /// cuts get their ids ahead of it. Delivery stays exactly-once: whichever of this drain or
     /// the queued main-async hop removes the path from pendingCutPaths first wins.
     func flushPendingCuts() {
         dispatchPrecondition(condition: .onQueue(.main))
@@ -118,26 +162,76 @@ final class Recorder {
         return true
     }
 
-    /// End the locked session: stop the engine and flush the trailing partial
-    /// segment. Returns its WAV path, or nil if it held no speech.
-    func exitLocked() -> String? {
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
-        converter = nil
-        return queue.sync {
-            locked = false
-            onSegmentCut = nil
-            defer {
-                samples.removeAll(keepingCapacity: false)
-                pendingVAD.removeAll()
-                frameEnergies.removeAll()
-            }
-            guard segmentHasSpeech, !samples.isEmpty else { return nil }
-            segmentIndex += 1
-            let url = Recorder.segmentURL(session: sessionId, index: segmentIndex)
-            writeWav(samples, sampleRate: 16000, to: url)  // synchronous: caller needs the path now
-            return url.path
+    /// Main thread. End the locked session from here, without stopping the
+    /// engine: when none runs (`stop` nil), or when stop `stop` did not come
+    /// back in time (MicStart). Flushes the trailing partial segment: its
+    /// WAV path, or nil if it held no speech. `taken` false: that stop took
+    /// the session's end itself (past every CoreAudio call; its answer is
+    /// on the way), nothing was done here.
+    func exitLocked(stop: Int?) -> (taken: Bool, trailing: String?) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        let claimed = queue.sync { () -> (taken: Bool, trailing: (segment: [Float], url: URL)?) in
+            guard claim(stop: stop) else { return (false, nil) }
+            return (true, takeTrailing())
         }
+        guard claimed.taken else { return (false, nil) }
+        return (true, Recorder.writeTrailing(claimed.trailing))
+    }
+
+    /// Main thread. Long dictation ended: on the audio queue (after any work
+    /// asked for earlier) remove the tap, stop the engine, then end the
+    /// session there, so every buffer the tap delivered is in the trailing
+    /// segment. `completion` gets its WAV path on the main thread (nil: no
+    /// speech, or the main thread ended the session first, exitLocked).
+    /// `began` as for start.
+    func stopAndExitLocked(stop: Int, began: @escaping () -> Void, completion: @escaping (String?) -> Void) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        outstanding += 1
+        audioQueue.async {
+            DispatchQueue.main.async(execute: began)
+            self.stopEngine()
+            let trailing = self.queue.sync { () -> (segment: [Float], url: URL)? in
+                defer { self.samples.removeAll(keepingCapacity: false) }
+                guard self.claim(stop: stop) else { return nil }
+                return self.takeTrailing()
+            }
+            let path = Recorder.writeTrailing(trailing)
+            DispatchQueue.main.async {
+                self.outstanding -= 1
+                completion(path)
+            }
+        }
+    }
+
+    /// Runs on `queue`: whether this caller gets stop `stop`'s audio (nil:
+    /// no stop runs, the caller always does).
+    private func claim(stop: Int?) -> Bool {
+        guard let stop else { return true }
+        guard takenStop < stop else { return false }
+        takenStop = stop
+        return true
+    }
+
+    /// Runs on `queue`. Leaves locked mode and takes the trailing partial
+    /// segment (nil: no speech). `onSegmentCut` stays until the next
+    /// session: flushPendingCuts, after this, still delivers through it.
+    private func takeTrailing() -> (segment: [Float], url: URL)? {
+        locked = false
+        defer {
+            samples.removeAll(keepingCapacity: false)
+            pendingVAD.removeAll()
+            frameEnergies.removeAll()
+            segmentHasSpeech = false
+        }
+        guard segmentHasSpeech, !samples.isEmpty else { return nil }
+        segmentIndex += 1
+        return (samples, Recorder.segmentURL(session: sessionId, index: segmentIndex))
+    }
+
+    private static func writeTrailing(_ trailing: (segment: [Float], url: URL)?) -> String? {
+        guard let trailing else { return nil }
+        writeWav(trailing.segment, sampleRate: 16000, to: trailing.url)
+        return trailing.url.path
     }
 
     /// Noise-floor seed: 20th percentile of chunk RMS over the given samples,
@@ -174,12 +268,93 @@ final class Recorder {
             .appendingPathComponent("voiceinput-seg-\(session)-\(index).wav")
     }
 
-    /// Returns false if the capture engine failed to start (no mic permission,
-    /// device wedged) so the caller can show an error instead of a fake recording.
-    @discardableResult
-    func start() -> Bool {
-        queue.sync { samples.removeAll(keepingCapacity: true) }
-        converter = nil
+    /// Main thread. Starts capture on the audio queue with the microphone
+    /// selected now. `began` is called on the main thread when the start
+    /// leaves the queue's line and begins (the caller arms its watchdog
+    /// then); `completion` gets, on the main thread, false if the
+    /// engine failed to start (no mic permission, no valid format) so the
+    /// caller can show an error instead of a fake recording. A start stuck in
+    /// CoreAudio calls it only when CoreAudio returns; the caller's watchdog
+    /// (MicStart) covers the wait.
+    func start(began: @escaping () -> Void, completion: @escaping (Bool) -> Void) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        let device = selectedDeviceID
+        outstanding += 1
+        audioQueue.async {
+            DispatchQueue.main.async(execute: began)
+            if let seconds = Recorder.faultStartHangSeconds { Thread.sleep(forTimeInterval: seconds) }
+            let ok = self.startOnAudioQueue(device: device)
+            DispatchQueue.main.async {
+                self.outstanding -= 1
+                completion(ok)
+            }
+        }
+    }
+
+    /// Main thread. Stops the engine on the audio queue (after any start
+    /// asked for earlier) and drops the captured audio: nobody wants it (the
+    /// double-tap window ran out, a lock entry was cancelled, a late start).
+    func tearDown() {
+        dispatchPrecondition(condition: .onQueue(.main))
+        outstanding += 1
+        audioQueue.async {
+            self.stopEngine()
+            self.queue.sync { self.samples.removeAll(keepingCapacity: false) }
+            DispatchQueue.main.async { self.outstanding -= 1 }
+        }
+    }
+
+    /// Main thread. Push-to-talk released: on the audio queue (after any
+    /// work asked for earlier) remove the tap, stop the engine, then take
+    /// the recording, so every buffer the tap delivered is in. `completion`
+    /// gets it on the main thread (nil: empty, or the main thread took the
+    /// audio first, takeRecording). `began` as for start.
+    func stopAndTakeRecording(stop: Int, began: @escaping () -> Void,
+                              completion: @escaping ((String, Double)?) -> Void) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        outstanding += 1
+        audioQueue.async {
+            DispatchQueue.main.async(execute: began)
+            self.stopEngine()
+            let captured = self.queue.sync { () -> [Float]? in
+                defer { self.samples.removeAll(keepingCapacity: false) }
+                return self.claim(stop: stop) ? self.samples : nil
+            }
+            let recording = captured.flatMap { Recorder.writeRecording($0) }
+            DispatchQueue.main.async {
+                self.outstanding -= 1
+                completion(recording)
+            }
+        }
+    }
+
+    /// Audio queue. After this no tap callback runs any more.
+    private func stopEngine() {
+        dispatchPrecondition(condition: .onQueue(audioQueue))
+        tappedInput?.removeTap(onBus: 0)
+        tappedInput = nil
+        engine?.stop()
+        queue.sync { converter = nil }
+    }
+
+    /// Main thread, while quitting. Waits up to `timeout` for the audio
+    /// queue to finish the work asked for so far; false if it is still busy
+    /// (stuck in CoreAudio). The main thread cannot see `outstanding` drop
+    /// meanwhile, so this asks the queue itself.
+    func waitForAudioQueue(timeout: TimeInterval) -> Bool {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard audioBusy else { return true }
+        let drained = DispatchSemaphore(value: 0)
+        audioQueue.async { drained.signal() }
+        return drained.wait(timeout: .now() + timeout) == .success
+    }
+
+    private func startOnAudioQueue(device: AudioDeviceID?) -> Bool {
+        dispatchPrecondition(condition: .onQueue(audioQueue))
+        queue.sync {
+            samples.removeAll(keepingCapacity: true)
+            converter = nil
+        }
         // Point the system default INPUT at the built-in mic (unless overridden in
         // the menu) and leave it there. This keeps a Bluetooth device (JBL/AirPods)
         // from ever being opened for input — which would drag it into low-quality
@@ -188,7 +363,7 @@ final class Recorder {
         // input node instead (setDeviceID / kAudioOutputUnitProperty_CurrentDevice)
         // silently captures nothing on this macOS. Output routing is untouched, so
         // music keeps playing on the Bluetooth device in full quality.
-        if let target = selectedDeviceID ?? Recorder.builtInMicDeviceID(),
+        if let target = device ?? Recorder.builtInMicDeviceID(),
            Recorder.defaultInputDevice() != target {
             Recorder.setDefaultInputDevice(target)
             // The switch is asynchronous in CoreAudio. Binding the engine while
@@ -207,7 +382,8 @@ final class Recorder {
         // installTap raise.
         for attempt in 0..<6 {
             if attempt > 0 { usleep(50_000) }
-            engine = AVAudioEngine()
+            let engine = AVAudioEngine()
+            self.engine = engine
             let input = engine.inputNode
             let inputFormat = input.outputFormat(forBus: 0)
             guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else { continue }
@@ -219,6 +395,9 @@ final class Recorder {
             engine.prepare()
             do {
                 try engine.start()
+                // Kept so the teardown removes the tap without asking the
+                // engine for its input node again.
+                tappedInput = input
                 return true
             } catch {
                 NSLog("VoiceInput: mic engine failed to start: %@", error.localizedDescription)
@@ -229,13 +408,23 @@ final class Recorder {
         return false
     }
 
-    /// Stop and flush to a new WAV (one file per recording, see PTTRecordings).
-    /// Returns (path, durationSeconds), or nil if empty. The caller owns the file.
-    func stop() -> (String, Double)? {
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
-        converter = nil
-        let captured = queue.sync { samples }
+    /// Main thread. Take the push-to-talk recording from here, without
+    /// stopping the engine: when none runs (`stop` nil), or when stop `stop`
+    /// did not come back in time (MicStart). The audio captured so far goes
+    /// to a new WAV. `taken` false: that stop took the recording itself
+    /// (past every CoreAudio call; its answer is on the way), nothing was
+    /// done here.
+    func takeRecording(stop: Int?) -> (taken: Bool, recording: (String, Double)?) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        let captured = queue.sync { () -> [Float]? in claim(stop: stop) ? samples : nil }
+        guard let captured else { return (false, nil) }
+        return (true, Recorder.writeRecording(captured))
+    }
+
+    /// Flush captured audio to a new WAV (one file per recording, see
+    /// PTTRecordings). Returns (path, durationSeconds), or nil if empty.
+    /// The caller owns the file.
+    private static func writeRecording(_ captured: [Float]) -> (String, Double)? {
         guard !captured.isEmpty else { return nil }
         let url = PTTRecordings.newURL(in: URL(fileURLWithPath: NSTemporaryDirectory()))
         writeWav(captured, sampleRate: 16000, to: url)
@@ -263,8 +452,27 @@ final class Recorder {
                                    UInt32(MemoryLayout<AudioDeviceID>.size), &d)
     }
 
+    /// Main thread. Read the input devices on `deviceQueue`, then store them
+    /// for the menu and call `completion`. While a read is still out (CoreAudio
+    /// not answering) no second one is queued and the menu keeps the last list.
+    func refreshMenuInputDevices(completion: @escaping () -> Void) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard !deviceReadRunning else { return }
+        deviceReadRunning = true
+        deviceQueue.async {
+            let builtIn = Recorder.builtInMicDeviceID()
+            let devices = Recorder.inputDevices()
+            DispatchQueue.main.async {
+                self.deviceReadRunning = false
+                self.menuBuiltInID = builtIn
+                self.menuInputDevices = devices
+                completion()
+            }
+        }
+    }
+
     /// All input-capable devices as (id, name), for the menu picker.
-    static func inputDevices() -> [(id: AudioDeviceID, name: String)] {
+    private static func inputDevices() -> [(id: AudioDeviceID, name: String)] {
         let system = AudioObjectID(kAudioObjectSystemObject)
         var listAddr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
@@ -303,7 +511,7 @@ final class Recorder {
 
     /// The built-in MacBook microphone's device ID, or nil if not found. Matches a
     /// device that has input streams and reports the built-in transport type.
-    static func builtInMicDeviceID() -> AudioDeviceID? {
+    private static func builtInMicDeviceID() -> AudioDeviceID? {
         let system = AudioObjectID(kAudioObjectSystemObject)
         var listAddr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
@@ -340,11 +548,15 @@ final class Recorder {
     private func append(_ buffer: AVAudioPCMBuffer) {
         // Build the converter lazily from the actual capture format — robust to
         // whatever sample rate / channel count the pinned device delivers.
-        if converter == nil {
-            guard buffer.format.channelCount > 0, buffer.format.sampleRate > 0 else { return }
-            converter = AVAudioConverter(from: buffer.format, to: recordFormat)
+        // Under `queue`: the audio queue resets it (start, stop). The
+        // conversion itself runs outside the lock.
+        let converter = queue.sync { () -> AVAudioConverter? in
+            if self.converter == nil, buffer.format.channelCount > 0, buffer.format.sampleRate > 0 {
+                self.converter = AVAudioConverter(from: buffer.format, to: recordFormat)
+            }
+            return self.converter
         }
-        guard let converter = converter else { return }
+        guard let converter else { return }
         let ratio = recordFormat.sampleRate / buffer.format.sampleRate
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 1024
         guard let out = AVAudioPCMBuffer(pcmFormat: recordFormat, frameCapacity: capacity) else { return }

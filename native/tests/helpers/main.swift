@@ -1,5 +1,5 @@
 // Checks for the Foundation-only helpers in Sources/VoiceInput/Recordings.swift,
-// StartupPolicy.swift and L10n.swift. `swift test` cannot run without Xcode, so
+// StartupPolicy.swift, L10n.swift and MicStart.swift. `swift test` cannot run without Xcode, so
 // tests/test_swift_helpers.py compiles this file together with them and runs
 // the result.
 // Exits 1 if any check fails.
@@ -689,6 +689,336 @@ check(L10n.resolveChinese(setting: nil, preferredLanguages: ["zh-Hant-HK"]), "zh
 check(L10n.resolveChinese(setting: "system", preferredLanguages: ["ZH-HANT-TW"]), "system language case does not matter")
 check(L10n.interfaceLanguageKey == "VIInterfaceLanguage", "defaults key")
 check(L10n.interfaceLanguageChoices == ["system", "zh", "en"], "menu choices in order")
+
+// Mic start (MicStart): engine work runs on a serial audio queue; a start
+// CoreAudio does not answer in time must fail the press and not freeze or
+// leave a recording state; its late answer brings the recorder back.
+do {
+    // Fast path: start, answer, reuse while hot, stop.
+    var mic = MicStart()
+    check(mic.phase == .idle && !mic.engineMayRun && !mic.isWedged, "mic starts idle")
+    check(mic.requestStart() == .dispatch(token: 1), "a press dispatches a start")
+    check(mic.engineMayRun && !mic.isRunning, "a pending start may run but does not capture yet")
+    check(mic.answered(token: 1, ok: true) == .started, "its answer starts the press")
+    check(mic.isRunning, "running after the answer")
+    check(mic.requestStart() == .alreadyRunning, "a press within the double-tap window reuses the hot engine")
+    check(mic.requestStop() == true && mic.phase == .idle, "a stop tears the running engine down")
+    check(mic.requestStop() == false, "a second stop queues nothing")
+    check(mic.requestStart() == .dispatch(token: 2), "the next press starts a new engine")
+    check(mic.answered(token: 2, ok: false) == .failed && mic.phase == .idle, "a failed start fails the press")
+    check(mic.timedOut(token: 2, keyDown: true) == .ignore && mic.phase == .idle, "a timeout after the answer changes nothing")
+}
+do {
+    // Timeout while the press waits, presses fail fast, the late answer recovers.
+    var mic = MicStart()
+    _ = mic.requestStart()
+    check(mic.timedOut(token: 1, keyDown: true) == .notResponding(.heldPress), "a stuck start fails the waiting press")
+    check(mic.isWedged && !mic.engineMayRun, "wedged after the timeout, nothing captures")
+    check(mic.requestStart() == .failFast, "a new press while stuck fails at once")
+    check(mic.isWedged, "a fail-fast press queues nothing")
+    check(mic.requestStop() == false, "no teardown queued behind the stuck start")
+    check(mic.timedOut(token: 1, keyDown: true) == .ignore, "the timeout is reported once")
+    check(mic.answered(token: 1, ok: true) == .recovered(tearDown: true),
+          "a late successful start is torn down, not taken as started")
+    check(mic.phase == .idle && !mic.isRunning, "back to idle after the late answer")
+    check(mic.requestStart() == .dispatch(token: 2), "presses start the engine again after recovery")
+    check(mic.answered(token: 2, ok: true) == .started, "and it captures")
+}
+do {
+    // A late failure after the timeout: nothing to tear down.
+    var mic = MicStart()
+    _ = mic.requestStart()
+    _ = mic.timedOut(token: 1, keyDown: true)
+    check(mic.answered(token: 1, ok: false) == .recovered(tearDown: false), "late failure: recovered, no teardown")
+    check(mic.phase == .idle, "idle after a late failure")
+}
+do {
+    // Release before the async start answers: the teardown is queued behind it.
+    var mic = MicStart()
+    _ = mic.requestStart()
+    check(mic.requestStop() == true, "a release while starting queues the teardown")
+    check(mic.phase == .starting(token: 1, wanted: false), "the start is no longer wanted")
+    check(mic.answered(token: 1, ok: true) == .ignore, "its late answer starts nothing")
+    check(mic.phase == .idle && !mic.engineMayRun, "idle after the unwanted start answers")
+}
+do {
+    // Unwanted start that never answers: the message shows, no press fails.
+    var mic = MicStart()
+    _ = mic.requestStart()
+    _ = mic.requestStop()
+    check(mic.timedOut(token: 1, keyDown: false) == .notResponding(.nobody), "stuck after the release: message only")
+    check(mic.requestStart() == .failFast, "and the next press fails fast")
+}
+do {
+    // A tap, then a press (or a lock entry) while its start is pending.
+    var mic = MicStart()
+    _ = mic.requestStart()
+    check(mic.requestStart() == .join, "the second press takes over the pending start")
+    check(mic.phase == .starting(token: 1, wanted: true), "joining dispatches nothing")
+    check(mic.answered(token: 1, ok: true) == .started, "the joined start answers the second press")
+    var failing = MicStart()
+    _ = failing.requestStart()
+    _ = failing.requestStart()
+    check(failing.answered(token: 1, ok: false) == .failed && failing.phase == .idle,
+          "a lock entry on a failing start fails, no locked state")
+    var stuck = MicStart()
+    _ = stuck.requestStart()
+    _ = stuck.requestStart()
+    check(stuck.timedOut(token: 1, keyDown: true) == .notResponding(.heldPress), "a stuck joined start fails the lock entry")
+}
+do {
+    // Double-tap window ran out (stop) during the start, then a new press:
+    // a new start behind the queued teardown, with its own watchdog.
+    var mic = MicStart()
+    _ = mic.requestStart()
+    _ = mic.requestStop()
+    check(mic.requestStart() == .dispatch(token: 2), "a press after the stop starts anew behind the teardown")
+    check(mic.answered(token: 1, ok: true) == .ignore, "the old start's answer is ignored")
+    check(mic.timedOut(token: 1, keyDown: true) == .ignore, "the old start's watchdog is ignored")
+    check(mic.phase == .starting(token: 2, wanted: true), "the new start is still pending")
+    check(mic.answered(token: 2, ok: true) == .started, "the new start answers the press")
+    // The old start stuck: the new one times out behind it.
+    var stuck = MicStart()
+    _ = stuck.requestStart()
+    _ = stuck.requestStop()
+    _ = stuck.requestStart()
+    check(stuck.timedOut(token: 2, keyDown: true) == .notResponding(.heldPress), "the newest start's backstop fails the press it never began for")
+    check(stuck.answered(token: 1, ok: true) == .ignore && stuck.isWedged, "the older answer does not end the wedge")
+    check(stuck.answered(token: 2, ok: true) == .recovered(tearDown: true), "the newest answer recovers")
+}
+do {
+    var mic = MicStart()
+    check(mic.answered(token: 7, ok: true) == .ignore && mic.phase == .idle, "a stray answer starts nothing")
+    check(mic.timedOut(token: 7, keyDown: true) == .ignore && !mic.isWedged, "a stray timeout wedges nothing")
+}
+
+do {
+    // A tap released while its start is pending keeps the engine wanted for
+    // the double-tap window. If the start sticks then, no key is down: the
+    // window ends without the error sound.
+    var mic = MicStart()
+    _ = mic.requestStart()
+    check(mic.phase == .starting(token: 1, wanted: true), "a released tap still wants its pending start")
+    check(mic.timedOut(token: 1, keyDown: false) == .notResponding(.releasedTap),
+          "stuck after a released tap: no error sound, the double-tap window ends")
+    check(mic.isWedged && mic.requestStart() == .failFast, "and the next press fails fast")
+    var held = MicStart()
+    _ = held.requestStart()
+    check(held.timedOut(token: 1, keyDown: true) == .notResponding(.heldPress), "stuck while the key is down: the press fails with the sound")
+    var stopped = MicStart()
+    _ = stopped.requestStart()
+    _ = stopped.requestStop()
+    check(stopped.timedOut(token: 1, keyDown: true) == .notResponding(.nobody), "a start nobody wants fails no press")
+}
+do {
+    // The watchdog is armed when the start begins on the audio queue; until
+    // then only the dispatch-time backstop runs.
+    var mic = MicStart()
+    _ = mic.requestStart()
+    check(mic.began(token: 1), "the current start's begin arms its watchdog")
+    _ = mic.requestStop()
+    check(mic.began(token: 1), "a stopped start still gets a watchdog (the message if it sticks)")
+    check(mic.requestStart() == .dispatch(token: 2), "a press after the stop dispatches behind it")
+    check(!mic.began(token: 1), "the older start's begin arms nothing")
+    check(mic.began(token: 2), "the newer start's begin arms its watchdog")
+    check(mic.answered(token: 2, ok: true) == .started && !mic.began(token: 2), "a begin after the answer arms nothing")
+    // Behind a stuck job the start never begins: the backstop fails the press.
+    var behind = MicStart()
+    _ = behind.requestStart()
+    _ = behind.requestStop()
+    _ = behind.requestStart()
+    check(behind.timedOut(token: 2, keyDown: true) == .notResponding(.heldPress), "never began: the backstop fails the waiting press")
+    check(!behind.began(token: 2), "its begin after the backstop arms nothing")
+    check(behind.requestStart() == .failFast, "presses fail fast behind it")
+    check(behind.answered(token: 2, ok: false) == .recovered(tearDown: false), "its late answer recovers")
+    check(MicStart.queueBackstopFactor > 1, "the backstop is longer than the watchdog it hands over to")
+}
+do {
+    // A press while long dictation waits for its start cancels it.
+    var mic = MicStart()
+    _ = mic.requestStart()
+    check(mic.requestStart() == .join, "the second press of a double-tap waits on the pending start")
+    check(mic.requestStop() == true, "a third press cancels: teardown queued behind the start")
+    check(mic.phase == .starting(token: 1, wanted: false), "the start is no longer wanted")
+    check(mic.answered(token: 1, ok: true) == .ignore && mic.phase == .idle, "its answer starts no session")
+    check(mic.requestStart() == .dispatch(token: 2), "a press after the cancel starts anew")
+    var stuck = MicStart()
+    _ = stuck.requestStart()
+    _ = stuck.requestStart()
+    _ = stuck.requestStop()
+    check(stuck.timedOut(token: 1, keyDown: false) == .notResponding(.nobody), "a cancelled lock entry that sticks fails no press")
+}
+do {
+    // Late answers and timeouts of stale starts change nothing.
+    var mic = MicStart()
+    _ = mic.requestStart()
+    _ = mic.requestStop()
+    _ = mic.requestStart()
+    check(mic.answered(token: 2, ok: true) == .started, "the newer start runs")
+    check(mic.answered(token: 1, ok: false) == .ignore && mic.isRunning, "an older failure does not stop it")
+    check(mic.timedOut(token: 1, keyDown: true) == .ignore && mic.isRunning, "an older timeout does not wedge it")
+    check(mic.answered(token: 2, ok: true) == .ignore && mic.isRunning, "a second answer changes nothing")
+    check(mic.timedOut(token: 2, keyDown: true) == .ignore && mic.isRunning, "a timeout after its answer changes nothing")
+    check(mic.answered(token: 3, ok: true) == .ignore && mic.isRunning, "an answer of a start never dispatched changes nothing")
+}
+do {
+    // Every sequence of presses, stops, answers and timeouts (up to 6
+    // steps): a pending start is always the newest one dispatched (main
+    // keeps its timer armed and drops older timers), and its timeout always
+    // ends the wait, so no press waits forever.
+    var bad = 0
+    func explore(_ mic: MicStart, newest: Int, depth: Int) {
+        if case .starting(let token, _) = mic.phase {
+            if token != newest { bad += 1 }
+            var probe = mic
+            if probe.timedOut(token: token, keyDown: true) == .ignore || probe.phase != .wedged(token: token) { bad += 1 }
+        }
+        guard depth > 0 else { return }
+        var next = mic
+        if case .dispatch(let token) = next.requestStart() {
+            if token != newest + 1 { bad += 1 }
+            explore(next, newest: token, depth: depth - 1)
+        } else {
+            explore(next, newest: newest, depth: depth - 1)
+        }
+        next = mic; _ = next.requestStop(); explore(next, newest: newest, depth: depth - 1)
+        for token in 1...3 {
+            for ok in [true, false] {
+                next = mic; _ = next.answered(token: token, ok: ok); explore(next, newest: newest, depth: depth - 1)
+            }
+            next = mic; _ = next.timedOut(token: token, keyDown: true); explore(next, newest: newest, depth: depth - 1)
+        }
+    }
+    explore(MicStart(), newest: 0, depth: 6)
+    check(bad == 0, "a pending start is always the newest, and its timeout always ends the wait (\(bad) bad states)")
+}
+
+// Stops that take a recording (MicStart.requestStopAndTake): the audio is
+// taken on the audio queue after the engine stopped; a stop that does not
+// come back in time falls back to the audio captured so far, wedges the
+// recorder until it returns, and its late audio is dropped.
+do {
+    // In time: push-to-talk released while the engine runs.
+    var mic = MicStart()
+    _ = mic.requestStart()
+    _ = mic.answered(token: 1, ok: true)
+    check(mic.requestStopAndTake() == .dispatch(token: 2), "a release queues a stop that takes the recording")
+    check(mic.phase == .idle && mic.stopsPending && mic.stopPending(token: 2), "the engine is no longer wanted, the recording is pending")
+    check(!mic.isWedged, "a pending stop is not a wedge")
+    check(mic.stopAnswered(token: 2) == .deliver, "its answer in time is the recording")
+    check(!mic.stopsPending && !mic.stopPending(token: 2), "nothing pending after the answer")
+    check(mic.stopTimedOut(token: 2, tookOver: true) == .ignore, "a watchdog after the answer changes nothing")
+    check(mic.stopAnswered(token: 2) == .ignore, "a second answer is not delivered again")
+    check(mic.requestStart() == .dispatch(token: 3), "the next press starts a new engine")
+}
+do {
+    // Released while the start is pending: the stop runs right after it.
+    var mic = MicStart()
+    _ = mic.requestStart()
+    check(mic.requestStopAndTake() == .dispatch(token: 2), "a release while starting queues the stop behind the start")
+    check(mic.phase == .starting(token: 1, wanted: false), "the start is no longer wanted (the stop tears it down)")
+    check(mic.answered(token: 1, ok: true) == .ignore, "the start's answer starts nothing")
+    check(mic.stopAnswered(token: 2) == .deliver, "the stop's answer is the recording")
+}
+do {
+    // No engine runs or is about to: take on the main thread, nothing queued.
+    var idle = MicStart()
+    check(idle.requestStopAndTake() == .takeNow && !idle.stopsPending, "no engine: take now, no stop queued")
+    var unwanted = MicStart()
+    _ = unwanted.requestStart()
+    _ = unwanted.requestStop()
+    check(unwanted.requestStopAndTake() == .takeNow, "a teardown already queued: take now")
+    var wedged = MicStart()
+    _ = wedged.requestStart()
+    _ = wedged.timedOut(token: 1, keyDown: true)
+    check(wedged.requestStopAndTake() == .takeNow && wedged.isWedged, "a stuck start: take now, still wedged")
+}
+do {
+    // Not back in time: the fallback goes on, presses fail fast, the late
+    // answer is dropped and brings the recorder back.
+    var mic = MicStart()
+    _ = mic.requestStart()
+    _ = mic.answered(token: 1, ok: true)
+    _ = mic.requestStopAndTake()
+    check(mic.stopTimedOut(token: 2, tookOver: true) == .fellBack, "a stop not back in time falls back to the audio so far")
+    check(mic.isWedged && !mic.stopsPending && !mic.stopPending(token: 2), "wedged, no longer pending")
+    check(mic.requestStart() == .failFast, "presses fail fast behind the stuck stop")
+    check(mic.stopTimedOut(token: 2, tookOver: true) == .ignore, "the fallback happens once")
+    check(mic.stopAnswered(token: 2) == .late, "its late answer is dropped, not delivered")
+    check(!mic.isWedged && mic.phase == .idle, "and the recorder is back")
+    check(mic.stopAnswered(token: 2) == .ignore, "a repeated late answer changes nothing")
+    check(mic.requestStart() == .dispatch(token: 3), "presses start the engine again")
+}
+do {
+    // The stop took the audio already when its watchdog fired: wait for its
+    // answer (a main-queue hop away), no fallback, no wedge.
+    var mic = MicStart()
+    _ = mic.requestStart()
+    _ = mic.answered(token: 1, ok: true)
+    _ = mic.requestStopAndTake()
+    check(mic.stopTimedOut(token: 2, tookOver: false) == .answerComing, "the stop has the audio: wait for it")
+    check(mic.stopPending(token: 2) && !mic.isWedged, "still pending, not wedged")
+    check(mic.stopAnswered(token: 2) == .deliver, "its answer is the recording")
+}
+do {
+    // A stuck stop and a stuck start behind it: wedged until both returned.
+    var mic = MicStart()
+    _ = mic.requestStart()
+    _ = mic.answered(token: 1, ok: true)
+    _ = mic.requestStopAndTake()                      // stop 2
+    check(mic.requestStart() == .dispatch(token: 3), "a press right after the release starts behind the stop")
+    _ = mic.stopTimedOut(token: 2, tookOver: true)
+    check(mic.requestStart() == .failFast, "a new press fails fast while the stop is stuck")
+    check(mic.timedOut(token: 3, keyDown: true) == .notResponding(.heldPress), "the start behind it fails its press")
+    check(mic.stopAnswered(token: 2) == .late && mic.isWedged, "the stop returning does not end the start's wedge")
+    check(mic.answered(token: 3, ok: true) == .recovered(tearDown: true) && !mic.isWedged, "the start returning does")
+}
+do {
+    // Every sequence of presses, stops, takes, answers and timeouts (up to 5
+    // steps): a stop's audio is used at most once (its answer in time or its
+    // fallback, never both), a pending stop's fallback always ends the wait,
+    // and the recorder is wedged exactly while a start or a fallen-back stop
+    // has not answered.
+    var bad = 0
+    func explore(_ mic: MicStart, used: Set<Int>, depth: Int) {
+        var wedgedStart = false
+        if case .wedged = mic.phase { wedgedStart = true }
+        if mic.isWedged != (wedgedStart || !mic.stuckStops.isEmpty) { bad += 1 }
+        if !mic.pendingStops.isDisjoint(with: mic.stuckStops) { bad += 1 }
+        if !mic.stuckStops.isEmpty, case .dispatch = { var m = mic; return m.requestStart() }() { bad += 1 }
+        for token in mic.pendingStops {
+            var probe = mic
+            if probe.stopTimedOut(token: token, tookOver: true) != .fellBack || probe.stopPending(token: token) { bad += 1 }
+        }
+        guard depth > 0 else { return }
+        var next = mic
+        _ = next.requestStart(); explore(next, used: used, depth: depth - 1)
+        next = mic; _ = next.requestStop(); explore(next, used: used, depth: depth - 1)
+        next = mic; _ = next.requestStopAndTake(); explore(next, used: used, depth: depth - 1)
+        for token in 1...3 {
+            next = mic; _ = next.answered(token: token, ok: true); explore(next, used: used, depth: depth - 1)
+            next = mic; _ = next.timedOut(token: token, keyDown: true); explore(next, used: used, depth: depth - 1)
+            next = mic
+            if next.stopAnswered(token: token) == .deliver {
+                if used.contains(token) { bad += 1 }
+                explore(next, used: used.union([token]), depth: depth - 1)
+            } else {
+                explore(next, used: used, depth: depth - 1)
+            }
+            for tookOver in [true, false] {
+                next = mic
+                if next.stopTimedOut(token: token, tookOver: tookOver) == .fellBack {
+                    if used.contains(token) || !tookOver { bad += 1 }
+                    explore(next, used: used.union([token]), depth: depth - 1)
+                } else {
+                    explore(next, used: used, depth: depth - 1)
+                }
+            }
+        }
+    }
+    explore(MicStart(), used: [], depth: 5)
+    check(bad == 0, "a stop's audio is used once, its fallback ends the wait, wedged exactly while one is stuck (\(bad) bad states)")
+}
 
 print("\(checks - failures)/\(checks) checks passed")
 exit(failures == 0 ? 0 : 1)

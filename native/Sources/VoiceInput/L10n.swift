@@ -41,7 +41,7 @@ enum L10n {
         case accessibility, microphone, openSetting, useAfterAuthorization
         case restart, restartError, tapFailed, loginItem, moveToApplications, loginItemError, loginItemApproval, openLoginSettings, alertOK
         case language, transcriptionChinese, transcriptionEnglish, transcriptionSwedish
-        case micMenu, history, quit, empty, builtIn
+        case micMenu, history, quit, empty, builtIn, micNotResponding
         case interfaceLanguageMenu, interfaceLanguageSystem, interfaceLanguageChinese, interfaceLanguageEnglish
         case modelMenu, modelSmall, modelLarge, modelNeedsDownload, modelSwitchBusy, modelSwitchPending
         case modelChoiceTitle, modelChoiceBody
@@ -100,6 +100,7 @@ enum L10n {
         case .quit: pair = ("退出 VoiceInput", "Quit VoiceInput")
         case .empty: pair = ("（空）", "(empty)")
         case .builtIn: pair = ("内置麦克风（默认）", "Built-in microphone (default)")
+        case .micNotResponding: pair = ("麦克风没有响应，请退出 VoiceInput 再重新打开", "The microphone isn’t responding. Quit VoiceInput and open it again.")
         case .interfaceLanguageMenu: pair = ("界面语言", "Interface Language")
         case .interfaceLanguageSystem: pair = ("跟随系统", "Follow System")
         case .interfaceLanguageChinese: pair = ("中文", "中文")
