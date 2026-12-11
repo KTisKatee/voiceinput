@@ -12,6 +12,10 @@ final class DownloadWindow: NSObject, NSWindowDelegate {
 
     private enum State { case downloading, done, failed }
     private var state = State.downloading
+    // What the texts are made from, so relabel() can show them again.
+    private var model = ""
+    private var bytes: (done: Int64, total: Int64) = (0, 0)
+    private var failure: (reason: String, retryIn: Int?) = ("", nil)
     private let window: NSWindow
     private let headline = NSTextField(labelWithString: "")
     private let detail = NSTextField(wrappingLabelWithString: "")
@@ -78,6 +82,7 @@ final class DownloadWindow: NSObject, NSWindowDelegate {
     /// to activate itself first or the window opens behind other apps.
     func show() {
         closeTimer?.invalidate(); closeTimer = nil
+        window.title = L10n.text(.downloadWindowTitle)
         NSApp.activate(ignoringOtherApps: true)
         if !window.isVisible {
             fitToContent()
@@ -104,36 +109,31 @@ final class DownloadWindow: NSObject, NSWindowDelegate {
     /// total 0 means the size is not known yet.
     func showProgress(model: String, done: Int64, total: Int64) {
         state = .downloading
+        self.model = model
+        bytes = (done, total)
         closeTimer?.invalidate(); closeTimer = nil
-        headline.stringValue = L10n.format(.downloadWindowModel, model)
         if total > 0 {
-            let percent = Int(100 * done / total)
             progress.stopAnimation(nil)
             progress.isIndeterminate = false
-            progress.doubleValue = Double(percent)
-            detail.stringValue = L10n.format(.downloadWindowProgress,
-                                             Double(done) / 1_000_000_000,
-                                             Double(total) / 1_000_000_000, percent)
+            progress.doubleValue = Double(Int(100 * done / total))
         } else {
             progress.isIndeterminate = true
             progress.startAnimation(nil)
-            detail.stringValue = L10n.text(.downloadWindowPreparing)
         }
         progress.isHidden = false
-        setButtons(primary: L10n.text(.downloadBackground), secondary: L10n.text(.downloadCancel))
+        relabel()
     }
 
     /// Downloaded and verified. A visible window says so and closes itself
     /// about 1.5 s later; a hidden one stays hidden.
     func showDone(model: String) {
         state = .done
-        headline.stringValue = model
+        self.model = model
         progress.stopAnimation(nil)
         progress.isIndeterminate = false
         progress.doubleValue = 100
         progress.isHidden = false
-        detail.stringValue = L10n.text(.downloadDone)
-        setButtons(primary: nil, secondary: nil)
+        relabel()
         closeTimer?.invalidate()
         guard window.isVisible else { return }
         let timer = Timer(timeInterval: 1.5, repeats: false) { [weak self] _ in
@@ -147,14 +147,43 @@ final class DownloadWindow: NSObject, NSWindowDelegate {
     /// retryIn: seconds until the app retries on its own, if it will.
     func showFailed(model: String, reason: String, retryIn: Int?) {
         state = .failed
+        self.model = model
+        failure = (reason, retryIn)
         closeTimer?.invalidate(); closeTimer = nil
-        headline.stringValue = L10n.format(.downloadWindowModel, model)
         progress.isHidden = true
         progress.stopAnimation(nil)
-        var text = L10n.format(.downloadWindowFailed, reason)
-        if let retryIn { text += "\n" + L10n.format(.downloadAutoRetry, retryIn) }
-        detail.stringValue = text
-        setButtons(primary: L10n.text(.downloadRetryButton), secondary: L10n.text(.downloadCancel))
+        relabel()
+    }
+
+    /// Every text and button title of the current state in the current
+    /// interface language. Leaves the state, the progress bar and the
+    /// close timer alone, so it also follows an Interface Language change.
+    /// The failure reason is shown as it was passed in.
+    func relabel() {
+        window.title = L10n.text(.downloadWindowTitle)
+        switch state {
+        case .downloading:
+            headline.stringValue = L10n.format(.downloadWindowModel, model)
+            if bytes.total > 0 {
+                detail.stringValue = L10n.format(.downloadWindowProgress,
+                                                 Double(bytes.done) / 1_000_000_000,
+                                                 Double(bytes.total) / 1_000_000_000,
+                                                 Int(100 * bytes.done / bytes.total))
+            } else {
+                detail.stringValue = L10n.text(.downloadWindowPreparing)
+            }
+            setButtons(primary: L10n.text(.downloadBackground), secondary: L10n.text(.downloadCancel))
+        case .done:
+            headline.stringValue = model
+            detail.stringValue = L10n.text(.downloadDone)
+            setButtons(primary: nil, secondary: nil)
+        case .failed:
+            headline.stringValue = L10n.format(.downloadWindowModel, model)
+            var text = L10n.format(.downloadWindowFailed, failure.reason)
+            if let retryIn = failure.retryIn { text += "\n" + L10n.format(.downloadAutoRetry, retryIn) }
+            detail.stringValue = text
+            setButtons(primary: L10n.text(.downloadRetryButton), secondary: L10n.text(.downloadCancel))
+        }
     }
 
     private func setButtons(primary primaryTitle: String?, secondary secondaryTitle: String?) {

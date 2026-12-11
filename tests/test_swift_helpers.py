@@ -1,5 +1,5 @@
 """Compile and run native/tests/helpers against the app's Foundation-only helpers
-(Recordings.swift, StartupPolicy.swift).
+(Recordings.swift, StartupPolicy.swift, L10n.swift).
 
 `swift test` needs Xcode's test runner, so the Swift checks are a plain
 executable that exits non-zero when a check fails.
@@ -19,6 +19,7 @@ def test_recordings_helpers(tmp_path):
     binary = tmp_path / "helpers-check"
     sources = [NATIVE / "Sources/VoiceInput/Recordings.swift",
                NATIVE / "Sources/VoiceInput/StartupPolicy.swift",
+               NATIVE / "Sources/VoiceInput/L10n.swift",
                NATIVE / "tests/helpers/main.swift"]
     build = subprocess.run(
         ["swiftc", "-O", "-module-cache-path", str(NATIVE / ".build/clang-module-cache"),

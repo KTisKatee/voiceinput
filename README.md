@@ -10,6 +10,7 @@ VoiceInput 是一个 Mac 菜单栏语音输入工具。语音识别用 [Qwen3-AS
 
 - 按住右边的 Command 键说话，松开后文字贴到光标所在位置。
 - Command+Shift+L 在中文、English、Svenska 三种转写语言之间切换，菜单里也能切。
+- 菜单里的“界面语言”决定菜单和窗口用中文还是英文：跟随系统（默认）、中文、English。选好后菜单马上换，不用重启 app。它和转写语言是两个设置，互不影响。
 - 中文里夹英文单词可以直接说。
 - 长段锁定：双击右 Command 进入长段模式，不用一直按着。说话时按停顿分段转写，边说边贴到光标处。按回车或右 Command 结束，最长 30 分钟，到时自动结束。
 - 菜单里的“历史记录”保留最近 10 条，点一条就复制到剪贴板。
@@ -100,6 +101,7 @@ VoiceInput is a menu-bar dictation app for macOS. Speech recognition runs locall
 
 - Hold the right Command key, speak, release: the text is pasted at the cursor.
 - Command+Shift+L cycles the transcription language between Chinese, English and Swedish (also in the menu).
+- The Interface Language menu sets the language of the menu and windows: Follow System (the default), 中文 or English. The menu switches right away, no restart needed. It is separate from the transcription language.
 - Mixed Chinese and English in one sentence works.
 - Long dictation: double-tap right Command to lock recording on. Speech is split at pauses and pasted at the cursor as you go. Press Return or right Command to finish. Sessions stop automatically after 30 minutes.
 - The History menu keeps the last 10 results. Click one to copy it to the clipboard.

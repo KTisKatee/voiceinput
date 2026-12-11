@@ -1,9 +1,38 @@
 import Foundation
 
-/// Menu and alert language follows the first macOS preferred language.
+/// Menu and alert language: the Interface Language menu choice, or the
+/// first macOS preferred language when it is "Follow System".
 /// The transcription language is deliberately independent.
 enum L10n {
-    static let chinese = Locale.preferredLanguages.first?.lowercased().hasPrefix("zh") == true
+    /// UserDefaults key of the Interface Language choice: "system", "zh" or "en".
+    static let interfaceLanguageKey = "VIInterfaceLanguage"
+    static let interfaceLanguageChoices = ["system", "zh", "en"]
+
+    /// Chinese UI or not. "zh" and "en" force the language; a missing or
+    /// unknown setting ("system") follows the first preferred language.
+    static func resolveChinese(setting: String?, preferredLanguages: [String]) -> Bool {
+        switch setting {
+        case "zh": return true
+        case "en": return false
+        default: return preferredLanguages.first?.lowercased().hasPrefix("zh") == true
+        }
+    }
+
+    /// The stored choice, "system" when missing or unknown.
+    static var interfaceLanguage: String {
+        let saved = UserDefaults.standard.string(forKey: interfaceLanguageKey) ?? "system"
+        return interfaceLanguageChoices.contains(saved) ? saved : "system"
+    }
+
+    static private(set) var chinese = resolveChinese(
+        setting: UserDefaults.standard.string(forKey: interfaceLanguageKey),
+        preferredLanguages: Locale.preferredLanguages)
+
+    /// Save the choice and switch text() to it; callers relabel what is on screen.
+    static func setInterfaceLanguage(_ choice: String) {
+        UserDefaults.standard.set(choice, forKey: interfaceLanguageKey)
+        chinese = resolveChinese(setting: choice, preferredLanguages: Locale.preferredLanguages)
+    }
 
     enum Key {
         case loading, checking, ready, downloading, downloadingShort
@@ -13,6 +42,7 @@ enum L10n {
         case restart, restartError, tapFailed, loginItem, moveToApplications, loginItemError, loginItemApproval, openLoginSettings, alertOK
         case language, transcriptionChinese, transcriptionEnglish, transcriptionSwedish
         case micMenu, history, quit, empty, builtIn
+        case interfaceLanguageMenu, interfaceLanguageSystem, interfaceLanguageChinese, interfaceLanguageEnglish
         case modelMenu, modelSmall, modelLarge, modelNeedsDownload, modelSwitchBusy, modelSwitchPending
         case modelChoiceTitle, modelChoiceBody
         case locked, finishing, unpasted, clipboardOnly, clipboardToast
@@ -70,6 +100,10 @@ enum L10n {
         case .quit: pair = ("退出 VoiceInput", "Quit VoiceInput")
         case .empty: pair = ("（空）", "(empty)")
         case .builtIn: pair = ("内置麦克风（默认）", "Built-in microphone (default)")
+        case .interfaceLanguageMenu: pair = ("界面语言", "Interface Language")
+        case .interfaceLanguageSystem: pair = ("跟随系统", "Follow System")
+        case .interfaceLanguageChinese: pair = ("中文", "中文")
+        case .interfaceLanguageEnglish: pair = ("English", "English")
         case .modelMenu: pair = ("识别模型", "Speech Model")
         case .modelSmall: pair = ("Qwen3-ASR 0.6B：小、快（约 %.1f GB）", "Qwen3-ASR 0.6B: smaller, faster (about %.1f GB)")
         case .modelLarge: pair = ("Qwen3-ASR 1.7B：大、准（约 %.1f GB）", "Qwen3-ASR 1.7B: larger, more accurate (about %.1f GB)")

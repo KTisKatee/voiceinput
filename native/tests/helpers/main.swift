@@ -1,5 +1,5 @@
-// Checks for the Foundation-only helpers in Sources/VoiceInput/Recordings.swift
-// and StartupPolicy.swift. `swift test` cannot run without Xcode, so
+// Checks for the Foundation-only helpers in Sources/VoiceInput/Recordings.swift,
+// StartupPolicy.swift and L10n.swift. `swift test` cannot run without Xcode, so
 // tests/test_swift_helpers.py compiles this file together with them and runs
 // the result.
 // Exits 1 if any check fails.
@@ -671,6 +671,24 @@ check(RightCommandHotkey.edge(keycode: rightCmd, flags: base | cmdFlag | rightBi
       "a repeated down while held: no second press")
 check(RightCommandHotkey.edge(keycode: rightCmd, flags: base | cmdFlag | leftBit, held: false) == nil,
       "an up while not held: no release")
+
+// Interface Language: "zh"/"en" override the system language; a missing or
+// unknown setting follows the first preferred language.
+check(L10n.resolveChinese(setting: nil, preferredLanguages: ["zh-Hans-CN", "en-US"]),
+      "no setting, Chinese system: Chinese")
+check(!L10n.resolveChinese(setting: nil, preferredLanguages: ["en-US", "zh-Hans-CN"]),
+      "no setting, English system: English")
+check(!L10n.resolveChinese(setting: nil, preferredLanguages: []), "no setting, no languages: English")
+check(L10n.resolveChinese(setting: "zh", preferredLanguages: ["en-US"]), "zh on an English system: Chinese")
+check(!L10n.resolveChinese(setting: "en", preferredLanguages: ["zh-Hans-CN"]), "en on a Chinese system: English")
+check(L10n.resolveChinese(setting: "system", preferredLanguages: ["zh-Hans-CN"]), "system follows Chinese")
+check(!L10n.resolveChinese(setting: "system", preferredLanguages: ["en-SE"]), "system follows English")
+check(L10n.resolveChinese(setting: "fr", preferredLanguages: ["zh-Hans-CN"]), "unknown value, Chinese system: Chinese")
+check(!L10n.resolveChinese(setting: "fr", preferredLanguages: ["en-US"]), "unknown value, English system: English")
+check(L10n.resolveChinese(setting: nil, preferredLanguages: ["zh-Hant-HK"]), "zh-Hant-HK system: Chinese")
+check(L10n.resolveChinese(setting: "system", preferredLanguages: ["ZH-HANT-TW"]), "system language case does not matter")
+check(L10n.interfaceLanguageKey == "VIInterfaceLanguage", "defaults key")
+check(L10n.interfaceLanguageChoices == ["system", "zh", "en"], "menu choices in order")
 
 print("\(checks - failures)/\(checks) checks passed")
 exit(failures == 0 ? 0 : 1)

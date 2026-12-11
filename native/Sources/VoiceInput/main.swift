@@ -15,7 +15,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var langItem: NSMenuItem!
     private var readyItem: NSMenuItem!
     private var loginItem: NSMenuItem!
-    private var displayedStatus = L10n.text(.loading)
+    // Relabeled when the Interface Language changes (relabelMenu).
+    private var interfaceLanguageMenu: NSMenu!
+    private var interfaceLanguageRoot: NSMenuItem!
+    private var micRoot: NSMenuItem!
+    private var modelRoot: NSMenuItem?
+    private var historyRoot: NSMenuItem!
+    private var quitItem: NSMenuItem!
+    // The first menu line, kept as a recipe so an Interface Language change
+    // can show it again in the new language.
+    private var statusText: () -> String = { L10n.text(.loading) }
+    private var displayedStatus: String { statusText() }
     private var missingPermissions: [L10n.Key] = []
     private var permissionTimer: Timer?
     private var microphoneRequestPending = false
@@ -29,8 +39,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var permissionMenuState: PermissionGuide.MenuState?
     private var tapNeedsRestart = false
     private var daemonHasExited = false
-    // Menu title for the exit, put back after a session it interrupted.
-    private var daemonExitText = ""
+    // Exit status for the menu title, put back after a session it interrupted.
+    private var daemonExitStatus: Int32 = 0
     private var retryTimer: Timer?
     private var retryDeadline: Date?
     private var retryAttempt = 0
@@ -105,9 +115,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let hotkey = Hotkey()
 
     private let languages = ["zh", "en", "sv"]
-    private let langLabels = ["zh": L10n.text(.transcriptionChinese),
-                              "en": L10n.text(.transcriptionEnglish),
-                              "sv": L10n.text(.transcriptionSwedish)]
+    private var langLabels: [String: String] {
+        ["zh": L10n.text(.transcriptionChinese),
+         "en": L10n.text(.transcriptionEnglish),
+         "sv": L10n.text(.transcriptionSwedish)]
+    }
     private var language = "zh"
     private let minDuration = 0.3
     private var ready = false
@@ -210,7 +222,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         langItem = NSMenuItem(title: langTitle(), action: #selector(toggleLang), keyEquivalent: "")
         langItem.target = self
         menu.addItem(langItem)
-        let micRoot = NSMenuItem(title: L10n.text(.micMenu), action: nil, keyEquivalent: "")
+        interfaceLanguageRoot = NSMenuItem(title: L10n.text(.interfaceLanguageMenu), action: nil, keyEquivalent: "")
+        interfaceLanguageMenu = NSMenu()
+        interfaceLanguageRoot.submenu = interfaceLanguageMenu
+        menu.addItem(interfaceLanguageRoot)
+        buildInterfaceLanguageMenu()
+        micRoot = NSMenuItem(title: L10n.text(.micMenu), action: nil, keyEquivalent: "")
         micMenu = NSMenu()
         micRoot.submenu = micMenu
         micMenu.delegate = self
@@ -225,10 +242,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             modelRoot.submenu = submenu
             submenu.delegate = self
             modelMenu = submenu
+            self.modelRoot = modelRoot
             menu.addItem(modelRoot)
             buildModelMenu()
         }
-        let historyRoot = NSMenuItem(title: L10n.text(.history), action: nil, keyEquivalent: "")
+        historyRoot = NSMenuItem(title: L10n.text(.history), action: nil, keyEquivalent: "")
         historyMenu = NSMenu()
         historyRoot.submenu = historyMenu
         menu.addItem(historyRoot)
@@ -238,7 +256,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
         menu.addItem(loginItem)
         menu.addItem(.separator())
-        let quitItem = NSMenuItem(title: L10n.text(.quit), action: #selector(quit), keyEquivalent: "q")
+        quitItem = NSMenuItem(title: L10n.text(.quit), action: #selector(quit), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
         statusItem.menu = menu
@@ -400,7 +418,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             NSLog("VoiceInput: daemon exited with status %d", status)
             self?.ready = false
             self?.daemonHasExited = true
-            self?.daemonExitText = L10n.format(.daemonExited, status)
+            self?.daemonExitStatus = status
             self?.setStatusText(L10n.format(.daemonExited, status))
             self?.refreshPermissionMenu()
             if case .locked = self?.mode {
@@ -806,7 +824,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .loadKeepingDownload:
             prepareDaemon()
         case .followDownload:
-            setStatusText(downloadStatusText())
+            setStatusText(self.downloadStatusText())
             downloadWindow.show()
         case .cancelDownloadThenLoad:
             downloadWindow.hide()
@@ -865,8 +883,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setStatusText(L10n.text(key))
     }
 
-    private func setStatusText(_ text: String) {
-        displayedStatus = text
+    /// The text is evaluated again each time the line is shown, so it
+    /// follows an Interface Language change.
+    private func setStatusText(_ text: @escaping @autoclosure () -> String) {
+        statusText = text
         updateDisplayedStatus()
     }
 
@@ -1532,7 +1552,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         // After a daemon-exit finalize ready is false: beginFinalize showed
         // "finishing", so put the exit title back.
-        if ready { setStatus(.ready) } else if daemonHasExited { setStatusText(daemonExitText) }
+        if ready { setStatus(.ready) } else if daemonHasExited { setStatusText(L10n.format(.daemonExited, self.daemonExitStatus)) }
         // A push-to-talk request sent before the session may still be running.
         showIdleIconIfIdle()
         // Remaining backlog: paste only if the target app is frontmost;
@@ -1705,6 +1725,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func selectMic(_ sender: NSMenuItem) {
         recorder.selectedDeviceID = (sender.representedObject as? NSNumber)?.uint32Value
         buildMicMenu()
+    }
+
+    // Interface Language submenu: Follow System, 中文, English.
+    private func buildInterfaceLanguageMenu() {
+        interfaceLanguageMenu.removeAllItems()
+        let labels: [String: L10n.Key] = ["system": .interfaceLanguageSystem,
+                                          "zh": .interfaceLanguageChinese,
+                                          "en": .interfaceLanguageEnglish]
+        let current = L10n.interfaceLanguage
+        for choice in L10n.interfaceLanguageChoices {
+            let item = NSMenuItem(title: L10n.text(labels[choice]!), action: #selector(selectInterfaceLanguage(_:)),
+                                  keyEquivalent: "")
+            item.target = self
+            item.representedObject = choice
+            item.state = choice == current ? .on : .off
+            interfaceLanguageMenu.addItem(item)
+        }
+    }
+
+    @objc private func selectInterfaceLanguage(_ sender: NSMenuItem) {
+        guard let choice = sender.representedObject as? String else { return }
+        L10n.setInterfaceLanguage(choice)
+        relabelMenu()
+    }
+
+    /// Show every menu line and both windows in the current interface language.
+    private func relabelMenu() {
+        permissionWindow.relabel()
+        downloadWindow.relabel()
+        updateDisplayedStatus()
+        refreshBackgroundDownloadItem()
+        permissionMenuState = nil
+        refreshPermissionMenu()
+        langItem.title = langTitle()
+        interfaceLanguageRoot.title = L10n.text(.interfaceLanguageMenu)
+        buildInterfaceLanguageMenu()
+        micRoot.title = L10n.text(.micMenu)
+        buildMicMenu()
+        modelRoot?.title = L10n.text(.modelMenu)
+        buildModelMenu()
+        historyRoot.title = L10n.text(.history)
+        refreshHistory(History.load())
+        loginItem.title = L10n.text(.loginItem)
+        quitItem.title = L10n.text(.quit)
     }
 
     @objc private func quit() { NSApp.terminate(nil) }

@@ -164,6 +164,15 @@ final class PermissionWindow: NSObject, NSWindowDelegate {
         window.orderOut(nil)
     }
 
+    /// The page again in the current interface language, same permissions
+    /// and page; an open window is refitted to the new texts.
+    func relabel() {
+        refresh()
+        guard window.isVisible else { return }
+        fitToContent()
+        onFrameChange?()
+    }
+
     /// Turn On was clicked (here or in the menu) and the system request
     /// made: PermissionGuide.addHintDelay later, if the permission is still
     /// off, the card shows how to drag VoiceInput into the list.
@@ -185,12 +194,16 @@ final class PermissionWindow: NSObject, NSWindowDelegate {
     /// and the OK row change.
     private func refresh() {
         let isDone = PermissionGuide.page(snapshot) == .done
+        // Texts follow an Interface Language change at the next refresh.
+        window.title = L10n.text(.permissionWindowTitle)
+        okButton.setText(L10n.text(.permissionDoneButton))
         headline.stringValue = L10n.text(isDone ? .permissionDoneTitle : .permissionHeadNeeded)
         subline.attributedStringValue = PermissionStyle.lines(
             L10n.text(isDone ? .permissionDoneBody : .permissionSubNeeded),
             size: 14, color: PermissionStyle.secondary, spacing: 3, alignment: .center)
         let now = Date()
         for permission in Permission.allCases {
+            cards[permission]?.relabel()
             cards[permission]?.apply(PermissionGuide.rowStyle(permission, snapshot),
                                      addHint: PermissionGuide.showsAddHint(permission, clickedAt: clickedTurnOn,
                                                                            now: now, snapshot))
@@ -354,16 +367,23 @@ final class PermissionCard: FilledView {
     private let button = PillButton(title: L10n.text(.permissionOpenButton), target: nil, action: nil)
     private let addHint = NSStackView()
     private var textWidth: NSLayoutConstraint!
+    private let name = PermissionStyle.label(size: 14.5, weight: .semibold, color: PermissionStyle.ink)
+    private let hintText = PermissionStyle.label(size: 12, color: PermissionStyle.secondary, wrapping: true)
+    private let reveal = LinkButton(title: "", target: nil, action: nil)
+    private let nameKey: L10n.Key
+    private let useKey: L10n.Key
 
     init(permission: PermissionRelaunch.Permission, width: CGFloat) {
         self.width = width
-        super.init(fill: .white, radius: 12, outline: PermissionStyle.line)
         let (nameKey, useKey, symbolName): (L10n.Key, L10n.Key, String) = {
             switch permission {
             case .microphone: return (.microphone, .permissionMicrophoneUse, "mic")
             case .accessibility: return (.accessibility, .permissionAccessibilityUse, "cursorarrow")
             }
         }()
+        self.nameKey = nameKey
+        self.useKey = useKey
+        super.init(fill: .white, radius: 12, outline: PermissionStyle.line)
 
         PermissionStyle.pin(tile, width: 38, height: 38)
         symbol.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
@@ -375,11 +395,7 @@ final class PermissionCard: FilledView {
             symbol.centerYAnchor.constraint(equalTo: tile.centerYAnchor),
         ])
 
-        let name = PermissionStyle.label(size: 14.5, weight: .semibold, color: PermissionStyle.ink)
-        name.stringValue = L10n.text(nameKey)
-        use.attributedStringValue = PermissionStyle.lines(L10n.text(useKey), size: 12.5,
-                                                          color: PermissionStyle.secondary, spacing: 2,
-                                                          alignment: .left)
+        relabel()
         text.addArrangedSubview(name)
         text.addArrangedSubview(use)
         text.orientation = .vertical
@@ -390,7 +406,6 @@ final class PermissionCard: FilledView {
         // The wrapped text gets exactly the width it was measured for.
         use.widthAnchor.constraint(equalTo: text.widthAnchor).isActive = true
 
-        granted.stringValue = L10n.text(.permissionAllowed)
         button.target = self
         button.action = #selector(turnOnClicked)
 
@@ -402,14 +417,10 @@ final class PermissionCard: FilledView {
 
         // Lined up with the name and description; hidden until apply().
         let hintIndent: CGFloat = 14 + 38 + 14
-        let hintText = PermissionStyle.label(size: 12, color: PermissionStyle.secondary, wrapping: true)
-        hintText.attributedStringValue = PermissionStyle.lines(L10n.text(.permissionAddHint), size: 12,
-                                                               color: PermissionStyle.secondary, spacing: 2,
-                                                               alignment: .left)
         hintText.preferredMaxLayoutWidth = width - hintIndent - 14
         hintText.widthAnchor.constraint(equalToConstant: width - hintIndent - 14).isActive = true
-        let reveal = LinkButton(title: L10n.text(.permissionShowInFinder), target: self,
-                                action: #selector(showInFinderClicked))
+        reveal.target = self
+        reveal.action = #selector(showInFinderClicked)
         let dragRow = NSStackView(views: [AppDragTile(), reveal])
         dragRow.orientation = .horizontal
         dragRow.alignment = .centerY
@@ -441,6 +452,21 @@ final class PermissionCard: FilledView {
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
+
+    /// Every text of the card in the current interface language; before
+    /// apply(), which measures the button and the "On" label.
+    func relabel() {
+        name.stringValue = L10n.text(nameKey)
+        use.attributedStringValue = PermissionStyle.lines(L10n.text(useKey), size: 12.5,
+                                                          color: PermissionStyle.secondary, spacing: 2,
+                                                          alignment: .left)
+        granted.stringValue = L10n.text(.permissionAllowed)
+        button.setText(L10n.text(.permissionOpenButton))
+        hintText.attributedStringValue = PermissionStyle.lines(L10n.text(.permissionAddHint), size: 12,
+                                                               color: PermissionStyle.secondary, spacing: 2,
+                                                               alignment: .left)
+        reveal.setText(L10n.text(.permissionShowInFinder))
+    }
 
     func apply(_ style: PermissionGuide.RowStyle, addHint showsAddHint: Bool) {
         addHint.isHidden = !showsAddHint
@@ -552,6 +578,13 @@ final class LinkButton: NSButton {
         updateTitle()
     }
 
+    func setText(_ text: String) {
+        guard text != title else { return }
+        title = text
+        updateTitle()
+        invalidateIntrinsicContentSize()
+    }
+
     private func updateTitle() {
         let color = hovering ? (PermissionStyle.coral.blended(withFraction: 0.15, of: .white) ?? PermissionStyle.coral)
             : PermissionStyle.coral
@@ -602,6 +635,13 @@ final class PillButton: NSButton {
         isBordered = false
         focusRingType = .none
         setButtonType(.momentaryChange)
+    }
+
+    func setText(_ text: String) {
+        guard text != title else { return }
+        title = text
+        invalidateIntrinsicContentSize()
+        needsDisplay = true
     }
 
     func setPrimary(_ primary: Bool) {
