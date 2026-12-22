@@ -1,7 +1,7 @@
 import Foundation
 
-/// Decisions made at launch and while waiting for permissions, and when the
-/// start cue of a hotkey press plays. Foundation only, so
+/// Decisions made at launch and while waiting for permissions, when the
+/// start cue of a hotkey press plays, and what a press that cannot record says. Foundation only, so
 /// native/tests/helpers can compile and check them without AppKit.
 
 /// Which speech model to use when the app starts.
@@ -29,6 +29,41 @@ enum StartupModel {
         if present.contains(buildDefault) { return .use(buildDefault, remember: true) }
         if let first = present.first { return .use(first, remember: true) }
         return .ask
+    }
+
+    /// What to do with the models at launch.
+    struct Plan: Equatable {
+        /// The model to load (or download, with none on this Mac); nil: ask.
+        var use: String?
+        /// Download this one in the background and switch to it when done.
+        var download: String?
+        /// `use` was downloaded but never loaded yet: should it not load, go
+        /// back to this one.
+        var fallback: String?
+    }
+
+    /// - pending: the model the user chose that was not in use yet
+    ///   (VIPendingModel).
+    /// A model on this Mac always comes before one that still needs a
+    /// download: that one is downloaded in the background. This includes a
+    /// saved choice that is not on this Mac (written by versions that saved
+    /// it before the download).
+    static func plan(saved: String?, pending: String?, onDisk: [String], buildDefault: String,
+                     choices: [String]) -> Plan {
+        let saved = saved.flatMap { choices.contains($0) ? $0 : nil }
+        let present = choices.filter { onDisk.contains($0) }
+        guard let wanted = pending.flatMap({ choices.contains($0) ? $0 : nil }) ?? saved else {
+            guard case .use(let name, _) = decide(saved: nil, onDisk: onDisk, buildDefault: buildDefault,
+                                                  choices: choices) else { return Plan() }
+            return Plan(use: name)
+        }
+        let other = saved.flatMap { $0 != wanted && present.contains($0) ? $0 : nil }
+            ?? present.first { $0 != wanted }
+        if present.contains(wanted) {
+            return Plan(use: wanted, fallback: saved == wanted ? nil : other)
+        }
+        if let other { return Plan(use: other, download: wanted) }
+        return Plan(use: wanted)
     }
 }
 
@@ -235,14 +270,127 @@ enum ModelSwitch {
         /// The download is for the selected model: start it (on success) or
         /// report the failure.
         case useDownloaded
-        /// The user switched to another, downloaded model meanwhile. The
-        /// choice stays; the finished model is only marked downloaded.
+        /// Another model is selected and stays so for now; what the
+        /// finished one means is decided by ModelHandover.afterDownload.
         case keepInBackground
     }
 
     static func finish(model: String, selected: String, switchWaiting: Bool) -> Finish {
         if switchWaiting { return .loadSelected }
         return model == selected ? .useDownloaded : .keepInBackground
+    }
+}
+
+/// "Model files are damaged, click to download again" (the selected model)
+/// while a download may be running, and choosing the selected model again.
+enum ModelRepair {
+    enum Action: Equatable {
+        /// No download running: start the repair download now.
+        case start
+        /// A download for this very model is running: show it, nothing new.
+        case followDownload
+        /// Another model downloads (in the background): stop it (its partial
+        /// files stay), then start the repair once it has stopped. The repair
+        /// line stays until then.
+        case stopOtherDownloadFirst
+    }
+
+    /// - downloading: the model a running download is for, nil if none.
+    static func action(target: String, downloading: String?) -> Action {
+        guard let downloading else { return .start }
+        return downloading == target ? .followDownload : .stopOtherDownloadFirst
+    }
+
+    /// Whether choosing the model that is already selected does anything:
+    /// only when nothing is loading, running or downloading it (a worker that
+    /// exited, a repair that never started), so it is loaded again.
+    static func reselectLoads(ready: Bool, workerRunning: Bool, downloadingIt: Bool, switchWaiting: Bool) -> Bool {
+        !ready && !workerRunning && !downloadingIt && !switchWaiting
+    }
+}
+
+/// Choosing a model that needs a download while the one in use works: the
+/// one in use stays selected, the chosen one (the pending model) downloads
+/// in the background (BackgroundDownload) and takes over when it is there.
+enum ModelHandover {
+    enum Choice: Equatable {
+        case nothing
+        /// The selected model again, with nothing running for it: load it.
+        case reload
+        /// The model in use again, while another is pending: stay with it.
+        /// A running download goes on (ModelSwitch.loadKeepingDownload).
+        case cancelPending
+        /// Load it now (or download it first, with no usable model).
+        case switchNow
+        case downloadThenSwitch
+    }
+
+    /// - reloads: ModelRepair.reselectLoads.
+    static func choose(target: String, selected: String, pending: String?, targetOnDisk: Bool,
+                       selectedUsable: Bool, reloads: Bool) -> Choice {
+        if target == selected {
+            if reloads { return .reload }
+            return pending == nil ? .nothing : .cancelPending
+        }
+        return !targetOnDisk && selectedUsable ? .downloadThenSwitch : .switchNow
+    }
+
+    /// The selected model works, or is on this Mac and about to.
+    static func selectedUsable(ready: Bool, onDisk: Bool, exited: Bool, damaged: Bool) -> Bool {
+        ready || onDisk && !exited && !damaged
+    }
+
+    /// The model to go back to if `target` does not load, nil if none.
+    /// - fallback: the same for the selected model, while that one loads.
+    static func fallback(target: String, selected: String, selectedUsable: Bool, fallback: String?) -> String? {
+        if target == selected || target == fallback { return nil }
+        return fallback ?? (selectedUsable ? selected : nil)
+    }
+
+    /// Whether the downloaded model may take over now: the worker is
+    /// replaced, so nothing may be recorded or wait for an answer.
+    /// - tapPending: after a tap, the second press of a double-tap may come.
+    static func mayTakeOver(idle: Bool, tapPending: Bool, transcriptionsPending: Bool, relaunching: Bool) -> Bool {
+        idle && !tapPending && !transcriptionsPending && !relaunching
+    }
+
+    enum Ended: Equatable { case downloaded, cancelled, diskFull, failed }
+
+    enum Next: Equatable {
+        case switchWhenIdle
+        /// Only marked downloaded; the user can switch to it.
+        case offer
+        case retryLater
+        /// The menu line offers to go on.
+        case stop(BackgroundDownload.Stop)
+    }
+
+    /// A download of `model`, not the selected one, ended.
+    static func afterDownload(model: String, pending: String?, ended: Ended) -> Next {
+        switch ended {
+        case .downloaded: return model == pending ? .switchWhenIdle : .offer
+        case .cancelled: return .stop(.paused)
+        case .diskFull: return .stop(.failed)
+        case .failed: return model == pending ? .retryLater : .stop(.failed)
+        }
+    }
+
+    /// Whether the retry timer may start the download of `model` again.
+    /// - cancelled: "Cancel Download" for the selected model.
+    /// - paused: the same for the pending one.
+    static func retriesAutomatically(model: String, selected: String, cancelled: Bool,
+                                     pending: String?, paused: Bool) -> Bool {
+        model == selected ? !cancelled : model == pending && !paused
+    }
+
+    /// What is kept for the next launch (StartupModel.plan): the selected
+    /// model only once it has loaded or nothing else works; until then the
+    /// one that works, with the new one pending. A download the user
+    /// cancelled does not start again by itself.
+    static func saved(selected: String, fallback: String?, pending: String?, paused: Bool)
+        -> (selected: String, pending: String?) {
+        if let fallback { return (fallback, selected) }
+        return (selected, paused ? nil : pending)
     }
 }
 
@@ -546,5 +694,105 @@ enum RightCommandHotkey {
         if down && !held { return .press }
         if !down && held { return .release }
         return nil
+    }
+}
+
+/// Right ⌘ pressed while idle, but nothing can be recorded and transcribed
+/// yet: which reason the floating message gives. The menu bar alone is easy
+/// to miss (or hidden, when it is crowded).
+enum BlockedPress {
+    /// What the app knows at the press (main.swift, blockedPress).
+    struct State: Equatable {
+        /// The worker has loaded the model.
+        var ready = false
+        var microphoneMissing = false
+        /// The app is restarting itself for a permission.
+        var relaunching = false
+        /// A damaged model waits for another model's download to stop.
+        var repairQueued = false
+        /// A model switch waits for the running download to stop.
+        var switchWaiting = false
+        /// Percent of a download running for the selected model.
+        var downloadPercent: Int?
+        var downloadCancelled = false
+        /// Seconds until a failed download is tried again.
+        var retrySeconds: Int?
+        var diskFull = false
+        var modelDamaged = false
+        /// The app's own model manifest or bundled model is incomplete.
+        var appIncomplete = false
+        /// The worker ended and is not being restarted.
+        var workerExited = false
+    }
+
+    enum Reason: Equatable {
+        case loading, repairWaiting
+        case downloading(percent: Int), downloadRetry(seconds: Int)
+        case downloadCancelled, diskFull, modelDamaged, appIncomplete, workerExited, noMicrophone
+        case micNotResponding, micStartFailed
+
+        /// The same reason, whatever the percent or the seconds.
+        func isSameKind(as other: Reason) -> Bool {
+            switch (self, other) {
+            case (.downloading, .downloading), (.downloadRetry, .downloadRetry): return true
+            default: return self == other
+            }
+        }
+    }
+
+    /// nil: nothing is in the way, the press records.
+    static func reason(_ state: State) -> Reason? {
+        if state.relaunching { return .loading }
+        // Before the model: "ready once it's downloaded" would not be true.
+        if state.microphoneMissing { return .noMicrophone }
+        if state.ready { return nil }
+        // Work under way, before the state it is about to replace.
+        if state.repairQueued { return .repairWaiting }
+        if state.switchWaiting { return .loading }
+        // "Cancel Download" while the download is still stopping.
+        if state.downloadCancelled { return .downloadCancelled }
+        if let percent = state.downloadPercent { return .downloading(percent: percent) }
+        if let seconds = state.retrySeconds { return .downloadRetry(seconds: max(1, seconds)) }
+        if state.diskFull { return .diskFull }
+        // These two are found after the worker exited, and say more.
+        if state.modelDamaged { return .modelDamaged }
+        if state.appIncomplete { return .appIncomplete }
+        if state.workerExited { return .workerExited }
+        // Checking the files, loading, or restarting after a crash.
+        return .loading
+    }
+
+    /// A press whose microphone did not start. nil: no key is down any more,
+    /// so nothing is said.
+    static func micFailure(notResponding: Bool, keyDown: Bool) -> Reason? {
+        guard keyDown else { return nil }
+        return notResponding ? .micNotResponding : .micStartFailed
+    }
+
+    static func message(_ reason: Reason, chinese: Bool = L10n.chinese) -> String {
+        switch reason {
+        case .loading: return L10n.text(.loadingShort, chinese: chinese)
+        case .repairWaiting: return L10n.text(.repairWaiting, chinese: chinese)
+        case .downloading(let percent): return L10n.format(.pressDownloading, chinese: chinese, percent)
+        case .downloadRetry(let seconds): return L10n.format(.pressDownloadRetry, chinese: chinese, seconds)
+        case .downloadCancelled: return L10n.text(.pressDownloadCancelled, chinese: chinese)
+        case .diskFull: return L10n.text(.pressDiskFull, chinese: chinese)
+        case .modelDamaged: return L10n.text(.pressModelDamaged, chinese: chinese)
+        case .appIncomplete: return L10n.text(.pressAppIncomplete, chinese: chinese)
+        case .workerExited: return L10n.text(.pressDaemonExited, chinese: chinese)
+        case .noMicrophone: return L10n.text(.pressNoMicrophone, chinese: chinese)
+        case .micNotResponding: return L10n.text(.micNotResponding, chinese: chinese)
+        case .micStartFailed: return L10n.text(.pressMicStartFailed, chinese: chinese)
+        }
+    }
+
+    /// Whether a press shows its message: not while the one an earlier press
+    /// showed is still up for the same reason (a double-tap, impatient
+    /// presses).
+    /// - last: the reason and text of the last message a press showed.
+    /// - onScreen: the text of the floating message up now, if any.
+    static func shows(_ reason: Reason, last: (reason: Reason, text: String)?, onScreen: String?) -> Bool {
+        guard let last, onScreen == last.text else { return true }
+        return !reason.isSameKind(as: last.reason)
     }
 }

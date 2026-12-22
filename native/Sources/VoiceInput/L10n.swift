@@ -35,8 +35,11 @@ enum L10n {
     }
 
     enum Key {
-        case loading, checking, ready, downloading, downloadingShort
+        case loading, checking, ready, downloading
         case manifestError, bundledIncomplete, daemonError, daemonExited
+        case transcriptionFailed, transcriptionFailedToast, transcriptionFailedNotSavedToast, noSpeech
+        case segmentsLost, segmentsLostNotSaved, serviceRestarted, serviceRestarting, modelDamaged, repairWaiting
+        case lockEndedRestarting, lockEndedStopped, loadingShort, recoveredRecordings, recoveredNotSaved
         case downloadFailed, downloadRetry, diskSpace, diskFull, invalidManifest, allSourcesFailed, authNeeded
         case accessibility, microphone, openSetting, useAfterAuthorization
         case restart, restartError, tapFailed, loginItem, moveToApplications, loginItemError, loginItemApproval, openLoginSettings, alertOK
@@ -45,13 +48,17 @@ enum L10n {
         case interfaceLanguageMenu, interfaceLanguageSystem, interfaceLanguageChinese, interfaceLanguageEnglish
         case modelMenu, modelSmall, modelLarge, modelNeedsDownload, modelSwitchBusy, modelSwitchPending
         case modelChoiceTitle, modelChoiceBody
+        case pressDownloading, pressDownloadRetry, pressDownloadCancelled, pressDiskFull, pressModelDamaged
+        case pressAppIncomplete, pressDaemonExited, pressNoMicrophone, pressMicStartFailed
         case locked, finishing, unpasted, clipboardOnly, clipboardToast
         case welcomeTitle, welcomeBody, welcomeButton
         case downloadWindowTitle, downloadWindowModel, downloadWindowProgress, downloadWindowPreparing
         case downloadBackground, downloadCancel, downloadDone, downloadWindowFailed, downloadAutoRetry
         case downloadRetryButton, downloadCancelled, diskSpaceShort, diskFullShort, permissionsActive
         case backgroundDownloading, backgroundDownloaded, modelDownloading
-        case backgroundPaused, backgroundFailed
+        case backgroundPaused, backgroundFailed, backgroundFailedReason, pendingDownloading
+        case modelMenuUsing, modelPendingDownloading, modelPendingReady
+        case pendingStarted, pendingCancelled, pendingDiskFull, switched, switchFailed, switchedModelDamaged
         case permissionWindowTitle, permissionHeadNeeded, permissionSubNeeded
         case permissionAllowed, permissionOpenButton, permissionProgress
         case permissionMicrophoneUse, permissionAccessibilityUse
@@ -59,18 +66,32 @@ enum L10n {
         case permissionDoneTitle, permissionDoneBody, permissionDoneButton
     }
 
-    static func text(_ key: Key) -> String {
+    static func text(_ key: Key, chinese: Bool = L10n.chinese) -> String {
         let pair: (String, String)
         switch key {
         case .loading: pair = ("正在加载模型…", "Loading model…")
         case .checking: pair = ("正在检查模型…", "Checking model…")
         case .ready: pair = ("就绪：按住右 ⌘ 说话", "Ready: hold Right ⌘ to speak")
         case .downloading: pair = ("正在下载模型… %d%%（%.1f / %.1f GB）", "Downloading model… %d%% (%.1f / %.1f GB)")
-        case .downloadingShort: pair = ("正在下载模型…", "Downloading model…")
         case .manifestError: pair = ("模型清单出错，请查看“控制台”", "Model manifest error, see Console")
         case .bundledIncomplete: pair = ("包内模型不完整，请查看“控制台”", "Bundled model incomplete, see Console")
         case .daemonError: pair = ("转写服务出错，请查看“控制台”", "Transcription service error, see Console")
         case .daemonExited: pair = ("转写服务已退出（%d），请重启软件", "Transcription service exited (%d), restart the app")
+        case .transcriptionFailed: pair = ("转写失败", "Transcription failed")
+        case .transcriptionFailedToast: pair = ("这段没转写成功，录音已保存", "Transcription failed; the recording was kept")
+        case .noSpeech: pair = ("没听到说话", "No speech heard")
+        case .transcriptionFailedNotSavedToast: pair = ("这段没转写成功，录音也没能保存", "Transcription failed, and the recording could not be saved")
+        case .segmentsLost: pair = ("有 %d 段没转写成功，录音已保存", "%d segments were not transcribed; recordings kept")
+        case .segmentsLostNotSaved: pair = ("有 %d 段没转写成功，其中 %d 段录音没能保存", "%d segments were not transcribed; %d of the recordings could not be saved")
+        case .serviceRestarted: pair = ("转写服务已重新启动，可以按右 ⌘ 说话了", "Transcription service restarted; hold Right ⌘ to speak")
+        case .serviceRestarting: pair = ("转写服务意外停止，正在重新启动…", "Transcription service stopped; restarting…")
+        case .modelDamaged: pair = ("模型文件已损坏，点此重新下载", "Model files are damaged, click to download again")
+        case .repairWaiting: pair = ("正在停止另一个模型的下载，之后重新下载损坏的文件…", "Stopping the other model’s download, then downloading the damaged files again…")
+        case .lockEndedRestarting: pair = ("转写服务意外停止，长转写已结束。服务重启好后会提示，到时再按右 ⌘", "The transcription service stopped, so long dictation ended. You’ll see a notice when it has restarted; then press Right ⌘ again")
+        case .lockEndedStopped: pair = ("转写服务意外停止，长转写已结束。请在菜单里重新启动 VoiceInput", "The transcription service stopped, so long dictation ended. Restart VoiceInput from the menu")
+        case .loadingShort: pair = ("模型加载中，请稍候", "Loading model…")
+        case .recoveredRecordings: pair = ("上次有 %d 段录音没转写完，已保存到 Failed Recordings 文件夹", "%d recordings from last time were not transcribed; saved in the Failed Recordings folder")
+        case .recoveredNotSaved: pair = ("上次有 %d 段录音没转写完，其中 %d 段没能保存", "%d recordings from last time were not transcribed; %d of them could not be saved")
         case .downloadFailed: pair = ("模型下载失败，点此重试", "Model download failed, click to retry")
         case .downloadRetry: pair = ("下载失败，%d 秒后重试（点此立即重试）", "Download failed, retrying in %d s (click to retry now)")
         case .diskSpace: pair = ("磁盘空间不足，还需要 %.1f GB，点此重试", "Not enough disk space, need %.1f GB more, click to retry")
@@ -113,6 +134,18 @@ enum L10n {
         case .modelSwitchPending: pair = ("还在转写，请稍后再切换", "Still transcribing, try again shortly")
         case .modelChoiceTitle: pair = ("选择识别模型", "Choose a speech model")
         case .modelChoiceBody: pair = ("请先选择识别模型，点下面的按钮后开始下载，下载好后可以离线使用。以后可以在菜单栏图标的“识别模型”里更换。", "Choose a speech model. The download starts when you click a button below; once downloaded, the model works offline. You can change it later under Speech Model in the menu-bar menu.")
+        // Right ⌘ pressed while the app cannot record (BlockedPress). "The
+        // first line" is the menu's status line, clickable in these states;
+        // the quoted names are the menu items .restart and .openSetting.
+        case .pressDownloading: pair = ("正在下载模型 %d%%，下载好就能用", "Downloading the model: %d%%. You can use it once that’s done")
+        case .pressDownloadRetry: pair = ("模型下载失败，%d 秒后自动重试。想现在重试，点菜单栏图标，再点第一行", "Model download failed, retrying in %d s. To retry now, click the menu bar icon, then the first line")
+        case .pressDownloadCancelled: pair = ("模型下载已取消。点菜单栏图标，再点第一行继续下载", "Model download cancelled. Click the menu bar icon, then the first line to resume")
+        case .pressDiskFull: pair = ("磁盘空间不足，模型没下载完。清理后点菜单栏图标，再点第一行重试", "Not enough disk space for the model. Free some space, then click the menu bar icon and the first line")
+        case .pressModelDamaged: pair = ("模型文件已损坏。点菜单栏图标，再点第一行重新下载", "Model files are damaged. Click the menu bar icon, then the first line to download again")
+        case .pressAppIncomplete: pair = ("软件自带的模型文件有问题，请重新安装 VoiceInput", "The model files inside the app are incomplete. Install VoiceInput again")
+        case .pressDaemonExited: pair = ("转写服务已退出。点菜单栏图标，选“重新启动 VoiceInput”", "The transcription service stopped. Click the menu bar icon and choose Restart VoiceInput")
+        case .pressNoMicrophone: pair = ("没有麦克风权限。点菜单栏图标，选“打开麦克风设置”", "No Microphone permission. Click the menu bar icon and choose Open Microphone settings")
+        case .pressMicStartFailed: pair = ("麦克风没启动成功。再试一次，或点菜单栏图标，在“麦克风”里换一个", "The microphone did not start. Try again, or click the menu bar icon and pick another one under Microphone")
         case .locked: pair = ("长转写中：按右 ⌘ 或回车结束", "Long dictation: press Right ⌘ or Enter to finish")
         case .finishing: pair = ("正在结束长转写…", "Finishing long dictation…")
         case .unpasted: pair = ("%d 段未粘贴，已存入历史记录", "%d segments not pasted, saved in History")
@@ -140,6 +173,18 @@ enum L10n {
         case .modelDownloading: pair = ("%@，下载中 %d%%", "%@, downloading %d%%")
         case .backgroundPaused: pair = ("“%@”下载已暂停，点此继续", "%@ download paused, click to resume")
         case .backgroundFailed: pair = ("“%@”下载失败，点此查看", "%@ download failed, click to view")
+        case .backgroundFailedReason: pair = ("“%@”下载失败（%@），点此查看", "%@ download failed (%@), click to view")
+        case .pendingDownloading: pair = ("正在下载“%@”：%d%%，下好自动切换，点此查看", "Downloading %@: %d%%, switches when done, click to view")
+        case .modelMenuUsing: pair = ("识别模型：正在用 %@", "Speech Model: using %@")
+        case .modelPendingDownloading: pair = ("%@，下载中 %d%%，下好自动切换", "%@, downloading %d%%, switches when done")
+        case .modelPendingReady: pair = ("%@，已下载好，说完就切换", "%@, downloaded, switches when you finish")
+        // %@ in these: "1.7B".
+        case .pendingStarted: pair = ("正在下载 %@，下好会自动切换，现在可以继续用", "Downloading %@. It switches over when done, and you can keep dictating meanwhile")
+        case .pendingCancelled: pair = ("不切换了，继续用 %@", "Staying with %@")
+        case .pendingDiskFull: pair = ("磁盘空间不足，%@ 没下载完，现在的模型照常能用。清理后在菜单里重试", "Not enough disk space to download %@. The current model still works. Free some space, then retry from the menu")
+        case .switched: pair = ("已切换到 %@", "Switched to %@")
+        case .switchFailed: pair = ("%@ 加载失败，正在换回 %@", "%@ could not be loaded, going back to %@")
+        case .switchedModelDamaged: pair = ("%@ 的文件已损坏，在菜单里再选一次它就会重新下载", "The %@ files are damaged. Choose it again in the menu to download them again")
         case .permissionWindowTitle: pair = ("权限设置", "Permissions")
         case .permissionHeadNeeded: pair = ("开两个权限就能用了", "Two permissions and you’re ready")
         case .permissionSubNeeded: pair = ("按住右 ⌘ 说话，松开就打字。\n开好以后会自动生效，不用重开 app。", "Hold Right ⌘ and speak; let go and it types.\nThey take effect on their own, no need to reopen the app.")
@@ -157,7 +202,7 @@ enum L10n {
         return chinese ? pair.0 : pair.1
     }
 
-    static func format(_ key: Key, _ arguments: CVarArg...) -> String {
-        String(format: text(key), locale: Locale(identifier: "en_US_POSIX"), arguments: arguments)
+    static func format(_ key: Key, chinese: Bool = L10n.chinese, _ arguments: CVarArg...) -> String {
+        String(format: text(key, chinese: chinese), locale: Locale(identifier: "en_US_POSIX"), arguments: arguments)
     }
 }

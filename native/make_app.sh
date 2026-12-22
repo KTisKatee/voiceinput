@@ -1,22 +1,29 @@
 #!/bin/bash
 # Build the Swift binary, wrap it in a signed VoiceInput.app so it has a real
 # bundle identity (permissions show as "VoiceInput"), and sign it with
-# SIGN_IDENTITY (default "-", ad-hoc; see cert/README.md). This build uses the external
-# .venv/model in the project dir recorded in its development Info.plist.
+# SIGN_IDENTITY (default "-", ad-hoc; see cert/README.md). This build uses the
+# model in models/Qwen3-ASR-1.7B-MLX-8bit of the project dir recorded in its
+# development Info.plist (or VOICEINPUT_MODEL_DIR). Needs
+# Xcode's Metal Toolchain (native/tools/build_metallib.sh).
 set -e
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$DIR"
-CLANG_MODULE_CACHE_PATH="${CLANG_MODULE_CACHE_PATH:-$DIR/.build/clang-module-cache}" \
-    swift build -c release -j 4 ${SWIFT_BUILD_FLAGS:-}
+METALLIB="$DIR/../vendor/mlx-metal/mlx.metallib"
+# Compiled from the mlx-swift sources every time, so it is never a stale one.
+bash "$DIR/tools/build_metallib.sh"
+# shellcheck disable=SC2086
+bash "$DIR/tools/swift_build.sh" --product VoiceInput ${SWIFT_BUILD_FLAGS:-}
 
 APP="${APP_PATH:-$DIR/VoiceInput.app}"
 if test -e "$APP"; then /usr/bin/trash "${APP:?}"; fi
 mkdir -p "${APP:?}/Contents/MacOS"
 cp .build/release/VoiceInput "${APP:?}/Contents/MacOS/VoiceInput"
+bash "$DIR/tools/embed_swift_libs.sh" "${APP:?}"
 
 # Start/stop/lock cue sounds → bundle Resources (Sounds.swift no-ops if absent).
 mkdir -p "${APP:?}/Contents/Resources"
+cp "$METALLIB" "${APP:?}/Contents/Resources/mlx.metallib"
 cp "$DIR/sounds/start.m4a" "$DIR/sounds/stop.m4a" "$DIR/sounds/lock.m4a" "${APP:?}/Contents/Resources/" 2>/dev/null || true
 
 cat > "${APP:?}/Contents/Info.plist" <<'PLIST'
@@ -26,7 +33,7 @@ cat > "${APP:?}/Contents/Info.plist" <<'PLIST'
 <dict>
     <key>CFBundleName</key><string>VoiceInput</string>
     <key>CFBundleDisplayName</key><string>VoiceInput</string>
-    <key>CFBundleIdentifier</key><string>io.github.ktiskatee.voiceinput</string>
+    <key>CFBundleIdentifier</key><string>BUNDLE_ID_PLACEHOLDER</string>
     <key>CFBundleVersion</key><string>1.0</string>
     <key>CFBundleShortVersionString</key><string>1.0</string>
     <key>CFBundleExecutable</key><string>VoiceInput</string>
@@ -38,6 +45,7 @@ cat > "${APP:?}/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
+plutil -replace CFBundleIdentifier -string "${BUNDLE_ID:-io.github.ktiskatee.voiceinput}" "${APP:?}/Contents/Info.plist"
 plutil -insert VIProjectDir -string "$(cd "$DIR/.." && pwd)" "${APP:?}/Contents/Info.plist"
 mkdir -p "${APP:?}/Contents/Resources/en.lproj" "${APP:?}/Contents/Resources/zh-Hans.lproj" "${APP:?}/Contents/Resources/zh-Hant.lproj" "${APP:?}/Contents/Resources/zh.lproj"
 cat > "${APP:?}/Contents/Resources/en.lproj/InfoPlist.strings" <<'STRINGS'

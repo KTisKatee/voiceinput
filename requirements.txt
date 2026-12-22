@@ -1,4 +1,6 @@
-# Direct dependencies, at the versions the release build was made and tested with.
+# Development-only Python environment: tests, the Python reference transcriber
+# in voiceinput/ (compared against the Swift one by tests/test_swift_asr.py) and
+# icon/make_icon.py. The app itself contains no Python.
 # requirements.lock pins these plus every indirect dependency, with hashes;
 # install from the lock and regenerate it (command in its header) after editing.
 mlx-audio==0.6.10

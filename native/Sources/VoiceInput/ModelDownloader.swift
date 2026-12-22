@@ -39,7 +39,9 @@ struct ModelManifest: Codable {
 enum ModelChoice {
     static let all = ["Qwen3-ASR-0.6B-MLX-8bit", "Qwen3-ASR-1.7B-MLX-8bit"]
     static let fallback = "Qwen3-ASR-1.7B-MLX-8bit"
+    /// The model in use; one still downloading is under pendingKey.
     static let defaultsKey = "VISelectedModel"
+    static let pendingKey = "VIPendingModel"
 }
 
 enum ModelLocator {
@@ -82,10 +84,30 @@ enum ModelLocator {
         return true
     }
 
-    static func existing(resources: URL, manifest: ModelManifest) -> URL? {
+    /// Files of `directory` whose size or sha256 differs from the manifest
+    /// (missing ones included). Reads every byte: only after a model failed
+    /// to load, where isComplete's size check said it was fine.
+    static func damagedFiles(_ directory: URL, manifest: ModelManifest) -> [String] {
+        manifest.files.filter { file in
+            let url = directory.appendingPathComponent(file.name)
+            guard let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? NSNumber,
+                  size.int64Value == file.size else { return true }
+            return (try? sha256(url))?.lowercased() != file.sha256.lowercased()
+        }.map(\.name)
+    }
+
+    /// `existing`, unless it is a downloaded model known to be damaged
+    /// (DamagedModels): its sizes are right, so it looks complete.
+    static func loadable(resources: URL, manifest: ModelManifest, damaged: Bool,
+                         support: URL = supportModels()) -> URL? {
+        guard let found = existing(resources: resources, manifest: manifest, support: support) else { return nil }
+        return damaged && !found.path.hasPrefix(resources.path + "/") ? nil : found
+    }
+
+    static func existing(resources: URL, manifest: ModelManifest, support: URL = supportModels()) -> URL? {
         let bundled = resources.appendingPathComponent("models/\(manifest.model)", isDirectory: true)
         if isComplete(bundled, manifest: manifest) { return bundled }
-        let support = supportModels().appendingPathComponent(manifest.model, isDirectory: true)
+        let support = support.appendingPathComponent(manifest.model, isDirectory: true)
         let storedURL = support.appendingPathComponent(".voiceinput-manifest.json")
         let stored = (try? Data(contentsOf: storedURL)).flatMap {
             try? JSONDecoder().decode(ModelManifest.self, from: $0)
@@ -93,6 +115,43 @@ enum ModelLocator {
         guard let stored, stored.isValid(for: manifest.model),
               stored.hasSameFiles(as: manifest) else { return nil }
         return isComplete(support, manifest: manifest) ? support : nil
+    }
+}
+
+/// Downloaded models that did not load and whose files do not match the
+/// manifest. Kept in UserDefaults: a quit before the repair is done must not
+/// make the next launch load them again. The next download of such a model
+/// is a repair (ModelDownloader.download(repair:)).
+struct DamagedModels {
+    static let key = "VIDamagedModels"
+    var defaults = UserDefaults.standard
+
+    func contains(_ name: String) -> Bool { (defaults.stringArray(forKey: Self.key) ?? []).contains(name) }
+
+    func insert(_ name: String) {
+        guard !contains(name) else { return }
+        defaults.set((defaults.stringArray(forKey: Self.key) ?? []) + [name], forKey: Self.key)
+    }
+
+    /// A download of `name` ended: only a complete, verified one clears it.
+    func downloadEnded(_ name: String, _ ended: ModelHandover.Ended) {
+        guard ended == .downloaded, contains(name) else { return }
+        let rest = (defaults.stringArray(forKey: Self.key) ?? []).filter { $0 != name }
+        if rest.isEmpty { defaults.removeObject(forKey: Self.key) } else { defaults.set(rest, forKey: Self.key) }
+    }
+}
+
+extension ModelHandover.Ended {
+    /// What a download's result means. The result was queued by the download
+    /// thread; a cancel the main thread handled before it wins over it,
+    /// success or failure.
+    init(_ result: Result<URL, Error>, cancelled: Bool) {
+        if cancelled { self = .cancelled; return }
+        switch result {
+        case .success: self = .downloaded
+        case .failure(DownloadError.cancelled): self = .cancelled
+        case .failure(let error): self = isDiskSpaceFailure(error) ? .diskFull : .failed
+        }
     }
 }
 
@@ -282,15 +341,19 @@ final class ModelDownloader {
         return try ModelLocator.bundledManifest(resources: resources, name: modelName)
     }
 
-    func download(progress: @escaping (Int64, Int64) -> Void) throws -> URL {
+    /// repair: the model on disk failed to load although every file has its
+    /// size; check the hashes and fetch the files that differ instead of
+    /// taking it as it is. Files with the right hash are kept (hard links).
+    func download(repair: Bool = false, progress: @escaping (Int64, Int64) -> Void) throws -> URL {
         try checkCancelled()
         let manifest = try manifest()
         try checkCancelled()
-        if let current = ModelLocator.existing(resources: resources, manifest: manifest) { return current }
+        if !repair, let current = ModelLocator.existing(resources: resources, manifest: manifest) { return current }
         let parent = ModelLocator.supportModels()
         try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
         let partial = parent.appendingPathComponent("\(modelName).partial", isDirectory: true)
         let final = parent.appendingPathComponent(modelName, isDirectory: true)
+        ModelInstall.recoverAside(final)
         let total = manifest.files.reduce(Int64(0)) { $0 + $1.size }
         try FileManager.default.createDirectory(at: partial, withIntermediateDirectories: true)
         var reused = Set<String>()
@@ -417,10 +480,77 @@ final class ModelDownloader {
         let manifestData = try JSONEncoder().encode(manifest)
         try manifestData.write(to: partial.appendingPathComponent(".voiceinput-manifest.json"), options: .atomic)
         try checkCancelled()
-        if FileManager.default.fileExists(atPath: final.path) {
-            try FileManager.default.removeItem(at: final)
-        }
-        try FileManager.default.moveItem(at: partial, to: final)
+        try ModelInstall.install(partial, as: final)
         return final
+    }
+}
+
+/// Putting a finished download in place of the model folder without a
+/// moment where neither is there: the old folder is renamed aside, the new
+/// one moved in, and only then the old one removed. If moving the new one in
+/// fails, the old one is put back. An aside folder left by a process that
+/// died in between is put back (no model folder) or removed (the new one is
+/// there) by the next install or download (recoverAside).
+enum ModelInstall {
+    /// `.<model>.old-<UUID>` next to the model folder.
+    static func isAside(_ name: String, of model: String) -> Bool {
+        let prefix = ".\(model).old-"
+        guard name.hasPrefix(prefix) else { return false }
+        let rest = String(name.dropFirst(prefix.count))
+        return UUID(uuidString: rest)?.uuidString == rest
+    }
+
+    static func asides(of final: URL) -> [URL] {
+        let parent = final.deletingLastPathComponent()
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: parent.path)) ?? []
+        return names.filter { isAside($0, of: final.lastPathComponent) }.sorted()
+            .map { parent.appendingPathComponent($0, isDirectory: true) }
+    }
+
+    /// With no model folder, put an aside one back; with one, remove the
+    /// asides (they are older models already replaced).
+    static func recoverAside(_ final: URL, move: (URL, URL) throws -> Void = defaultMove) {
+        let fm = FileManager.default
+        for aside in asides(of: final) {
+            if !fm.fileExists(atPath: final.path) {
+                do {
+                    try move(aside, final)
+                    NSLog("VoiceInput: model folder put back from %@", aside.lastPathComponent)
+                    continue
+                } catch {
+                    NSLog("VoiceInput: cannot put back %@: %@", aside.path, error.localizedDescription)
+                    return
+                }
+            }
+            try? fm.removeItem(at: aside)
+        }
+    }
+
+    static func defaultMove(_ from: URL, _ to: URL) throws {
+        try FileManager.default.moveItem(at: from, to: to)
+    }
+
+    /// Replace `final` by `partial` (see above). `move` is for tests.
+    static func install(_ partial: URL, as final: URL, move: (URL, URL) throws -> Void = defaultMove) throws {
+        let fm = FileManager.default
+        recoverAside(final, move: move)
+        var aside: URL?
+        if fm.fileExists(atPath: final.path) {
+            let target = final.deletingLastPathComponent()
+                .appendingPathComponent(".\(final.lastPathComponent).old-\(UUID().uuidString)", isDirectory: true)
+            try move(final, target)
+            aside = target
+        }
+        do {
+            try move(partial, final)
+        } catch {
+            if let aside {
+                do { try move(aside, final) } catch {
+                    NSLog("VoiceInput: cannot put the old model back from %@: %@", aside.path, error.localizedDescription)
+                }
+            }
+            throw error
+        }
+        if let aside { try? fm.removeItem(at: aside) }
     }
 }

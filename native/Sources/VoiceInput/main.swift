@@ -5,8 +5,8 @@ import CoreGraphics
 import ServiceManagement
 
 // Menu-bar shell and TCC identity: it owns the mic (Recorder), the hotkey
-// (Hotkey), and the paste (Paster), so permissions read "VoiceInput". The Python
-// daemon only does MLX inference and requests nothing.
+// (Hotkey), and the paste (Paster), so permissions read "VoiceInput". Speech
+// recognition runs in this process on MLX (Daemon.swift, VoiceInputASR).
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var historyMenu: NSMenu!
@@ -39,6 +39,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var permissionMenuState: PermissionGuide.MenuState?
     private var tapNeedsRestart = false
     private var daemonHasExited = false
+    // When a worker that crashed or hung after it was ready was last
+    // restarted automatically; a second failure soon after is left to the
+    // user (the menu's Restart).
+    private var lastAutoRestart: Date?
+    // A worker restarted after a crash: say so once the new one is ready
+    // (not before), with a floating message too when the crash cost the
+    // user something (a recording, a long-dictation session).
+    private var announceRestartWhenReady = false
+    private var restartNeedsToast = false
+    // The selected model failed to load and its files do not match the
+    // manifest: the status line offers to download it again.
+    private var modelDamaged = false
+    // Models to download again even though every file has the right size,
+    // kept across launches.
+    private let damagedModels = DamagedModels()
+    // The model chosen while the selected one works: downloading in the
+    // background, takes over when it is there (ModelHandover).
+    private var pendingModel: String?
+    // Its download was cancelled: only the menu line goes on with it.
+    private var pendingPaused = false
+    // It was chosen again while its cancelled download was still stopping.
+    private var restartPendingWhenStopped = false
+    // It is downloaded and waits for a recording or transcription to end.
+    private var handoverTimer: Timer?
+    // The model that worked before the selected one, until that has loaded:
+    // back to it if it does not.
+    private var fallbackModel: String?
+    private var announceSwitch = false
+    // A repair was asked for while another model was downloading: that
+    // download is being stopped, and the repair starts when it has
+    // (ModelRepair.stopOtherDownloadFirst).
+    private var repairQueued = false
     // Exit status for the menu title, put back after a session it interrupted.
     private var daemonExitStatus: Int32 = 0
     private var retryTimer: Timer?
@@ -150,6 +182,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var mode: Mode = .idle
     private var lastTapEnd: Date?
     private var suppressNextRelease = false
+    // The last message shown for a press that could not record (BlockedPress).
+    private var lastBlockedPress: (reason: BlockedPress.Reason, text: String)?
     private var graceTimer: Timer?
     // The capture engine's state; its work runs on Recorder's audio queue.
     private var micEngine = MicStart()
@@ -174,6 +208,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var pendingIds = Set<Int>()
     private var segmentTexts: [Int: String] = [:]
     private var segmentWavs: [Int: String] = [:]
+    // Segments of this session that got no text (error answer, not sent,
+    // the worker gone) and whether each WAV could be moved to
+    // FailedRecordings. Told once at the end.
+    private var lostTally = KeepTally()
+    // The worker ended during this session: the segments still to come (the
+    // tail, a cut in flight) are not sent anywhere but kept, and the session
+    // finishes once the tail is in. What to tell the user then:
+    // lockEndedRestarting or lockEndedStopped.
+    private var sessionWorkerLost: L10n.Key?
 
     // Live-paste session state (R4/R4.1). All mutated on the main queue; the
     // paste queue only does clipboard + CGEvent work, in enqueue (= segment)
@@ -219,9 +262,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func startUp() {
-        // Push-to-talk WAVs of an earlier run that ended before its answers came.
+        // Recordings of an earlier run that ended (quit, crash) before their
+        // text came: recovered into FailedRecordings, not deleted.
         let temporary = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
-        DispatchQueue.global(qos: .utility).async { PTTRecordings.removeStale(in: temporary) }
+        DispatchQueue.global(qos: .utility).async {
+            let recovered = LeftoverRecordings.recover(in: temporary)
+            FailedRecordings.prune()
+            guard recovered.total > 0 else { return }
+            DispatchQueue.main.async {
+                Toast.shared.show(recovered.notSaved == 0
+                    ? L10n.format(.recoveredRecordings, recovered.total)
+                    : L10n.format(.recoveredNotSaved, recovered.total, recovered.notSaved))
+            }
+        }
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         setIcon("working")
 
@@ -250,7 +303,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshMicDevices()
         // Model choice only applies to the standalone app, which manages its
         // own model files. The development build uses the checkout's models/.
-        let standalone = DaemonResources.resolve(resourcePath: Bundle.main.resourcePath, projectDir: projectDir).appDirectory != nil
+        let standalone = DaemonResources.resolve(resourcePath: Bundle.main.resourcePath, projectDir: projectDir).standalone
         if standalone {
             let modelRoot = NSMenuItem(title: L10n.text(.modelMenu), action: nil, keyEquivalent: "")
             let submenu = NSMenu()
@@ -286,7 +339,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hotkey.onRelease = { [weak self] in self?.handleRelease() }
         hotkey.onLanguageToggle = { [weak self] in self?.toggleLang() }
         runFirstLaunchDialog(askModel: askModel)
-        if askModel { prepareDaemon() } else if standalone { resumeBackgroundDownloadAfterRelaunch() }
+        if askModel { prepareDaemon() } else if standalone {
+            startPendingDownload()
+            resumeBackgroundDownloadAfterRelaunch()
+        }
         checkPermissions()
         // After the model choice (above): a missing permission (either of
         // the two) opens the Permissions window; after a permission relaunch
@@ -334,21 +390,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // prepareDaemon reports that instead of downloading.
             let bundled = resources.appendingPathComponent("models/\(name)", isDirectory: true)
             if FileManager.default.fileExists(atPath: bundled.path) { return true }
-            guard let manifest = try? ModelLocator.bundledManifest(resources: resources, name: name) else { return false }
-            return ModelLocator.existing(resources: resources, manifest: manifest) != nil
+            return modelOnDisk(name)
         }
-        let decision = StartupModel.decide(saved: UserDefaults.standard.string(forKey: ModelChoice.defaultsKey),
-                                           onDisk: onDisk, buildDefault: buildDefaultModel,
-                                           choices: ModelChoice.all)
-        switch decision {
-        case .ask:
-            return true
-        case .use(let name, let remember):
-            selectedModel = name
-            if remember { UserDefaults.standard.set(name, forKey: ModelChoice.defaultsKey) }
-            buildModelMenu()
-            return false
-        }
+        let plan = StartupModel.plan(saved: UserDefaults.standard.string(forKey: ModelChoice.defaultsKey),
+                                     pending: UserDefaults.standard.string(forKey: ModelChoice.pendingKey),
+                                     onDisk: onDisk, buildDefault: buildDefaultModel,
+                                     choices: ModelChoice.all)
+        guard let name = plan.use else { return true }
+        selectedModel = name
+        pendingModel = plan.download
+        fallbackModel = plan.fallback
+        announceSwitch = plan.fallback != nil
+        saveModelChoice()
+        buildModelMenu()
+        return false
     }
 
     /// A permission relaunch found a download running in the background:
@@ -358,8 +413,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
               name != selectedModel, !downloadingModel,
               let resources = Bundle.main.resourceURL,
               !FileManager.default.fileExists(atPath: resources.appendingPathComponent("models/\(name)").path),
-              let manifest = try? ModelLocator.bundledManifest(resources: resources, name: name),
-              ModelLocator.existing(resources: resources, manifest: manifest) == nil else { return }
+              (try? ModelLocator.bundledManifest(resources: resources, name: name)) != nil,
+              !modelOnDisk(name) else { return }
         let base = DaemonResources.resolve(resourcePath: Bundle.main.resourcePath, projectDir: projectDir)
         startModelDownload(resources: resources, name: name, base: base, showWindow: false)
     }
@@ -396,10 +451,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func wireDaemon(_ target: Daemon) {
         target.onReady = { [weak self] in
-            self?.ready = true
-            self?.daemonHasExited = false
-            self?.setStatus(.ready)
-            self?.refreshPermissionMenu()
+            guard let self else { return }
+            self.ready = true
+            self.daemonHasExited = false
+            self.setStatus(.ready)
+            self.refreshPermissionMenu()
+            self.selectedModelLoaded()
+            // After a crash: only now can the user press again.
+            if self.announceRestartWhenReady {
+                self.announceRestartWhenReady = false
+                self.flashStatusText(L10n.text(.serviceRestarted), duration: 3)
+                if self.restartNeedsToast { Toast.shared.show(L10n.text(.serviceRestarted)) }
+                self.restartNeedsToast = false
+            }
         }
         target.onText = { [weak self] text in self?.handleText(text) }
         target.onSegment = { [weak self] id, text in
@@ -415,41 +479,183 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
             if let wav = self.segmentWavs.removeValue(forKey: id) {
-                try? FileManager.default.removeItem(atPath: wav)
+                if text == nil {
+                    // Failed: keep the audio and say so now and at the end.
+                    self.lostTally.add(FailedRecordings.keep(wav))
+                    self.flashStatusText(L10n.text(.transcriptionFailed), duration: 2)
+                } else {
+                    try? FileManager.default.removeItem(atPath: wav)
+                }
             }
             if case .finalizing = self.mode, self.pendingIds.isEmpty, self.trailingStop == nil {
                 self.finishFinalize(reason: nil)
             }
         }
-        target.onError = { [weak self] error in
-            NSLog("VoiceInput daemon error: %@", error)
-            if self?.ready == false {
-                self?.setStatus(.daemonError)
-            }
-            // A failed push-to-talk request: leave the "working" icon.
-            self?.showIdleIconIfIdle()
+        target.onError = { [weak self] error, kept in
+            // A failed push-to-talk request (its WAV kept if it could be):
+            // leave the "working" icon and say so.
+            NSLog("VoiceInput transcription error: %@", error)
+            guard let self else { return }
+            if !self.ready { self.setStatus(.daemonError) }
+            self.showIdleIconIfIdle()
+            var tally = KeepTally()
+            tally.add(kept)
+            self.showTranscriptionFailed(tally)
         }
-        target.onExit = { [weak self] status in
-            NSLog("VoiceInput: daemon exited with status %d", status)
-            self?.ready = false
-            self?.daemonHasExited = true
-            self?.daemonExitStatus = status
-            self?.setStatusText(L10n.format(.daemonExited, status))
-            self?.refreshPermissionMenu()
-            if case .locked = self?.mode {
-                self?.beginFinalize(byEnter: false)
-            }
-            if case .finalizing = self?.mode {
-                self?.finishFinalize(reason: "daemon exited")
+        target.onExit = { [weak self, weak target] status in
+            guard let self else { return }
+            let reason = target?.lastExit
+            let wasReady = target?.becameReady ?? false
+            NSLog("VoiceInput: transcription worker exited with status %d (%@)", status, String(describing: reason))
+            self.ready = false
+            self.daemonHasExited = true
+            self.daemonExitStatus = status
+            self.setStatusText(L10n.format(.daemonExited, status))
+            self.refreshPermissionMenu()
+            // A model just switched to did not load: back to the one before.
+            if !wasReady && reason != .requested && self.goBackToPreviousModel() { return }
+            let restart = wasReady && reason != .requested && reason != .noModel && self.mayRestartAfterCrash
+            let lostRecordings = target?.keptAtExit ?? KeepTally()
+            let sessionHit = self.isSessionActive
+            if sessionHit { self.sessionLostWorker(restarting: restart) }
+            // Push-to-talk recordings it had not answered: kept if possible.
+            if lostRecordings.total > 0 { self.showTranscriptionFailed(lostRecordings) }
+            if restart {
+                self.restartAfterCrash(userAffected: lostRecordings.total > 0 || sessionHit)
+            } else if wasReady {
+                if reason != .requested && reason != .noModel {
+                    NSLog("VoiceInput: transcription worker failed again soon after a restart; leaving it stopped")
+                }
+            } else if case .loadFailed = reason {
+                self.checkModelAfterLoadFailure()
+            } else if reason == .timedOut {
+                self.checkModelAfterLoadFailure()
             }
         }
+    }
+
+    /// The worker ended while a long-dictation session runs or finishes.
+    /// Its unanswered segments get no text: their WAVs are kept now. The
+    /// session ends, but only after its tail is in (beginFinalize takes
+    /// it; trailingTaken keeps it instead of sending it), so the last words
+    /// are kept too and counted.
+    private func sessionLostWorker(restarting: Bool) {
+        sessionWorkerLost = restarting ? .lockEndedRestarting : .lockEndedStopped
+        for id in pendingIds.sorted() {
+            let wav = segmentWavs.removeValue(forKey: id)
+            let kept = wav.flatMap { FailedRecordings.keep($0) }
+            lostTally.add(kept)
+            NSLog("VoiceInput: segment %d unanswered at the worker exit; %@: %@", id,
+                  kept == nil ? "not kept" : "kept", kept?.path ?? wav ?? "?")
+        }
+        pendingIds.removeAll()
+        if case .locked = mode { beginFinalize(byEnter: false) }
+        if case .finalizing = mode, trailingStop == nil { finishFinalize(reason: nil) }
+    }
+
+    /// Menu bar and a floating message: recordings got no text; say whether
+    /// they could be kept (FailedRecordings).
+    private func showTranscriptionFailed(_ tally: KeepTally) {
+        guard tally.total > 0 else { return }
+        flashStatusText(L10n.text(.transcriptionFailed), duration: 2.5)
+        Toast.shared.show(tally.notSaved == 0 ? L10n.text(.transcriptionFailedToast)
+                                              : L10n.text(.transcriptionFailedNotSavedToast))
+    }
+
+    /// Whether a worker that crashed now is restarted automatically: not
+    /// during a relaunch, and at most once in two minutes.
+    private var mayRestartAfterCrash: Bool {
+        guard !relaunching else { return false }
+        if let last = lastAutoRestart, Date().timeIntervalSince(last) < 120 { return false }
+        return true
+    }
+
+    /// A worker that was working crashed, hung (killed) or broke the
+    /// protocol: start a fresh one. Its recordings were kept. The menu bar
+    /// says it is restarting; "restarted, you can press again" comes when
+    /// the new worker is ready (onReady).
+    private func restartAfterCrash(userAffected: Bool) {
+        lastAutoRestart = Date()
+        announceRestartWhenReady = true
+        restartNeedsToast = userAffected
+        restartDaemon()
+        setStatus(.serviceRestarting)
+        setIcon("working")
+    }
+
+    /// The selected model did not load. In the standalone app, hash its
+    /// files against the manifest: damaged files in a downloaded model are
+    /// offered for download again (the status line); a damaged bundled model
+    /// cannot be, and says so. The menu keeps "service exited" otherwise.
+    private func checkModelAfterLoadFailure() {
+        guard DaemonResources.resolve(resourcePath: Bundle.main.resourcePath, projectDir: projectDir).standalone,
+              let resources = Bundle.main.resourceURL,
+              let manifest = try? ModelLocator.bundledManifest(resources: resources, name: selectedModel) else { return }
+        let generation = modelGeneration
+        let name = selectedModel
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let directory = ModelLocator.existing(resources: resources, manifest: manifest)
+            let damaged = directory.map { ModelLocator.damagedFiles($0, manifest: manifest) } ?? []
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.modelGeneration == generation, self.selectedModel == name,
+                      self.daemonHasExited, let directory else { return }
+                guard !damaged.isEmpty else {
+                    NSLog("VoiceInput: model files match the manifest; the load failure is something else")
+                    return
+                }
+                NSLog("VoiceInput: damaged model files in %@: %@", directory.path, damaged.joined(separator: ", "))
+                if directory.path.hasPrefix(resources.path + "/") {
+                    self.setStatus(.bundledIncomplete)
+                } else {
+                    self.modelDamaged = true
+                    self.damagedModels.insert(name)
+                    self.setStatus(.modelDamaged)
+                }
+                self.setIcon("error")
+            }
+        }
+    }
+
+    /// "Model files are damaged, click to download again": the downloader
+    /// keeps the files whose hash is right and fetches the others. While
+    /// another model downloads, that download is stopped first and the
+    /// repair starts when it has (the line keeps offering it until then).
+    private func repairModel() {
+        guard modelDamaged, !relaunching, Bundle.main.resourceURL != nil else { return }
+        switch ModelRepair.action(target: selectedModel, downloading: downloadingModel ? downloadContext?.1 : nil) {
+        case .start:
+            startRepair()
+        case .followDownload:
+            downloadWindow.show()
+        case .stopOtherDownloadFirst:
+            NSLog("VoiceInput: repair of %@ waits for the running download to stop", selectedModel)
+            repairQueued = true
+            switchWaitingForDownload = true
+            activeDownloader?.cancel()
+            refreshBackgroundDownloadItem()
+            setStatus(.repairWaiting)
+        }
+    }
+
+    private func startRepair() {
+        guard let resources = Bundle.main.resourceURL else { return }
+        repairQueued = false
+        modelDamaged = false
+        let base = DaemonResources.resolve(resourcePath: Bundle.main.resourcePath, projectDir: projectDir)
+        daemon = Daemon()
+        wireDaemon(daemon)
+        ready = false
+        daemonHasExited = false
+        refreshPermissionMenu()
+        modelGeneration += 1
+        startModelDownload(resources: resources, name: selectedModel, base: base, showWindow: true)
     }
 
     private func prepareDaemon() {
         // The new instance loads the model; see relaunch.
         if relaunching { loadAfterFailedRelaunch = true; return }
         let base = DaemonResources.resolve(resourcePath: Bundle.main.resourcePath, projectDir: projectDir)
-        guard base.appDirectory != nil,
+        guard base.standalone,
               let resources = Bundle.main.resourceURL else {
             daemon.start(resources: base)  // development build
             return
@@ -458,21 +664,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let generation = modelGeneration
         let name = selectedModel
         guard let manifest = try? ModelLocator.bundledManifest(resources: resources, name: name) else {
+            if goBackToPreviousModel() { return }
             setStatus(.manifestError)
             setIcon("error")
             return
         }
         setStatus(.checking)
+        // Known to be damaged: not loaded again but repaired, below.
+        let damaged = damagedModels.contains(name)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let bundled = resources.appendingPathComponent("models/\(name)", isDirectory: true)
             let bundledExists = FileManager.default.fileExists(atPath: bundled.path)
             let model = bundledExists
                 ? (ModelLocator.isComplete(bundled, manifest: manifest) ? bundled : nil)
-                : ModelLocator.existing(resources: resources, manifest: manifest)
+                : ModelLocator.loadable(resources: resources, manifest: manifest, damaged: damaged)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.modelGeneration == generation else { return }
                 if let model {
                     self.daemon.start(resources: base.usingModel(model))
+                } else if self.goBackToPreviousModel() {
+                    return
                 } else if bundledExists {
                     // A bundled model means this is full; never download in full.
                     self.setStatus(.bundledIncomplete)
@@ -505,8 +716,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         backgroundStop = nil
         retryTimer?.invalidate(); retryTimer = nil
         retryDeadline = nil
+        restartPendingWhenStopped = false
+        if name == pendingModel { pendingPaused = false; saveModelChoice() }
         downloadContext = (resources, name, base)
         let downloader = modelDownloaders[name] ?? ModelDownloader(resources: resources, modelName: name)
+        let repair = damagedModels.contains(name)
         modelDownloaders[name] = downloader
         downloader.resetCancel()
         activeDownloader = downloader
@@ -524,7 +738,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             defer { ProcessInfo.processInfo.endActivity(activity) }
             let result: Result<URL, Error>
             do {
-                result = .success(try downloader.download { done, total in
+                result = .success(try downloader.download(repair: repair) { done, total in
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.activeDownloader === downloader, !downloader.isCancelled else { return }
                         self.downloadProgress = (done, total)
@@ -540,51 +754,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 result = .failure(error)
             }
             DispatchQueue.main.async { [weak self] in
-                // Cancelled while the last file was checked and moved into
-                // place: the user asked to stop, so do not load this model.
-                var outcome = result
-                if case .success = result, downloader.isCancelled { outcome = .failure(DownloadError.cancelled) }
-                self?.downloadFinished(name: name, base: base, result: outcome)
+                // Cancelled before this result was handled, whatever it is:
+                // the user asked to stop, so neither load nor retry.
+                let ended = ModelHandover.Ended(result, cancelled: downloader.isCancelled)
+                self?.downloadFinished(name: name, base: base, ended: ended,
+                                       result: ended == .cancelled ? .failure(DownloadError.cancelled) : result)
             }
         }
     }
 
     /// The running download ended (downloaded and verified, failed or
     /// cancelled). ModelSwitch.finish decides what it means now.
-    private func downloadFinished(name: String, base: DaemonResources, result: Result<URL, Error>) {
+    private func downloadFinished(name: String, base: DaemonResources, ended: ModelHandover.Ended,
+                                  result: Result<URL, Error>) {
         downloadingModel = false
         activeDownloader = nil
         let waiting = switchWaitingForDownload
         switchWaitingForDownload = false
         refreshBackgroundDownloadItem()
         let display = Self.modelDisplayName(name)
-        var cancelled = false
-        if case .failure(let error) = result, case DownloadError.cancelled = error { cancelled = true }
+        let cancelled = ended == .cancelled
+        damagedModels.downloadEnded(name, ended)
         switch ModelSwitch.finish(model: name, selected: selectedModel, switchWaiting: waiting) {
         case .loadSelected:
-            // Keep the files; load whatever is selected now.
+            // Keep the files; load whatever is selected now, or start the
+            // repair that waited for this download to stop.
             backgroundStop = nil
-            prepareDaemon()
+            if repairQueued && modelDamaged && damagedModels.contains(selectedModel) {
+                startRepair()
+            } else {
+                repairQueued = false
+                prepareDaemon()
+            }
         case .keepInBackground:
-            // The user's choice stays. A finished model is only marked
+            // The selected model works on. A finished model takes over if
+            // the user chose it (pendingModel); otherwise it is only marked
             // downloaded, so switching to it later is instant.
             switch result {
             case .success:
+                retryAttempt = 0
                 buildModelMenu()
                 downloadWindow.showDone(model: display)
-                flashStatusText(L10n.format(.backgroundDownloaded, Self.modelSizeName(name)), duration: 4)
             case .failure(let error):
-                // The menu line stays, to resume or to reopen the window.
-                if cancelled {
-                    backgroundStop = .paused
-                    downloadWindow.hide()
-                } else {
-                    backgroundStop = .failed
-                    downloadFailureReason = Self.failureReason(error)
-                    downloadWindow.showFailed(model: display, reason: downloadFailureReason ?? "", retryIn: nil)
-                }
-                refreshBackgroundDownloadItem()
+                if !cancelled { downloadFailureReason = Self.failureReason(error) }
             }
+            switch ModelHandover.afterDownload(model: name, pending: pendingModel, ended: ended) {
+            case .switchWhenIdle:
+                switchToPendingWhenIdle()
+            case .offer:
+                flashStatusText(L10n.format(.backgroundDownloaded, Self.modelSizeName(name)), duration: 4)
+            case .retryLater:
+                backgroundStop = .failed
+                scheduleDownloadRetry()
+            case .stop(let stop):
+                // The menu line stays, to resume or to reopen the window.
+                backgroundStop = stop
+                if stop == .paused {
+                    downloadWindow.hide()
+                    if restartPendingWhenStopped { startPendingDownload() }
+                } else {
+                    downloadWindow.showFailed(model: display, reason: downloadFailureReason ?? "", retryIn: nil)
+                    if name == pendingModel {
+                        Toast.shared.show(L10n.format(.pendingDiskFull, Self.modelSizeName(name)))
+                    }
+                }
+            }
+            refreshBackgroundDownloadItem()
         case .useDownloaded:
             switch result {
             case .success(let model):
@@ -660,11 +895,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let display = Self.modelDisplayName(name)
             switch line {
             case .downloading:
-                backgroundDownloadItem?.title = L10n.format(.backgroundDownloading, display, downloadPercent)
+                backgroundDownloadItem?.title = L10n.format(
+                    name == pendingModel ? .pendingDownloading : .backgroundDownloading, display, downloadPercent)
             case .paused:
                 backgroundDownloadItem?.title = L10n.format(.backgroundPaused, display)
             case .failed:
-                backgroundDownloadItem?.title = L10n.format(.backgroundFailed, display)
+                if let reason = downloadFailureReason, !reason.isEmpty {
+                    backgroundDownloadItem?.title = L10n.format(.backgroundFailedReason, display, String(reason.prefix(80)))
+                } else {
+                    backgroundDownloadItem?.title = L10n.format(.backgroundFailed, display)
+                }
             case .hidden:
                 break
             }
@@ -704,6 +944,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// The first menu line: while downloading it reopens the download window;
     /// after a failure or a cancel it starts the download again.
     @objc private func statusLineClicked() {
+        if modelDamaged { repairModel(); return }
+        if repairQueued { return }
         if downloadingModel {
             if foregroundDownloading, !downloadCancelled, !switchWaitingForDownload { downloadWindow.show() }
             return
@@ -714,15 +956,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// automatic: the retry timer ran out. Then the window is only updated;
     /// a retry the user asked for brings it to the front.
     /// A failed background download (another model is selected) is retried
-    /// in the background from its window.
+    /// in the background, automatically only if it is the pending model.
     private func retryModelDownload(automatic: Bool) {
         guard !downloadingModel, let context = downloadContext else { return }
-        if context.1 == selectedModel {
-            retryTimer?.invalidate(); retryTimer = nil
-            retryDeadline = nil
-        } else if automatic {
-            return
-        }
+        stopRetryTimer()
+        if automatic && !ModelHandover.retriesAutomatically(
+            model: context.1, selected: selectedModel, cancelled: downloadCancelled,
+            pending: pendingModel, paused: pendingPaused) { return }
         startModelDownload(resources: context.0, name: context.1, base: context.2, showWindow: !automatic)
     }
 
@@ -734,6 +974,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // A background download: just stop it, the selected model runs on.
             // A failed one that is not running is only marked paused.
             downloadFailureReason = nil
+            stopRetryTimer()
+            restartPendingWhenStopped = false
+            if context.1 == pendingModel { pendingPaused = true; saveModelChoice() }
             if downloadingModel { activeDownloader?.cancel() } else { backgroundStop = .paused }
             refreshBackgroundDownloadItem()
             return
@@ -756,8 +999,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let manifest = try? ModelLocator.bundledManifest(resources: resources, name: name)
             var title = modelTitle(name, manifest: manifest)
             if downloadingModel, downloadContext?.1 == name, activeDownloader?.isCancelled == false {
-                title = L10n.format(.modelDownloading, title, downloadPercent)
-            } else if let manifest, ModelLocator.existing(resources: resources, manifest: manifest) == nil {
+                title = L10n.format(name == pendingModel ? .modelPendingDownloading : .modelDownloading,
+                                    title, downloadPercent)
+            } else if name == pendingModel, handoverTimer != nil {
+                title = L10n.format(.modelPendingReady, title)
+            } else if manifest != nil, !modelOnDisk(name) {
                 title = L10n.format(.modelNeedsDownload, title)
             }
             let item = NSMenuItem(title: title, action: #selector(selectModel(_:)), keyEquivalent: "")
@@ -786,14 +1032,168 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func selectModel(_ sender: NSMenuItem) {
         guard let name = sender.representedObject as? String, ModelChoice.all.contains(name) else { return }
         guard !relaunching else { return }
-        guard case .idle = mode else { flashStatusText(L10n.text(.modelSwitchBusy)); return }
-        guard !hasPendingTranscriptions else { flashStatusText(L10n.text(.modelSwitchPending)); return }
-        // Re-choosing the current model only matters if its daemon died.
-        if name == selectedModel && !daemonHasExited { return }
+        // Re-choosing the current model only matters when nothing is loading,
+        // running or downloading it (its worker died, a repair never
+        // started), or when another one is pending.
+        let reloads = ModelRepair.reselectLoads(
+            ready: ready, workerRunning: daemon.isRunning, downloadingIt: foregroundDownloading,
+            switchWaiting: switchWaitingForDownload)
+        switch ModelHandover.choose(target: name, selected: selectedModel, pending: pendingModel,
+                                    targetOnDisk: modelOnDisk(name), selectedUsable: selectedModelUsable,
+                                    reloads: reloads) {
+        case .nothing:
+            return
+        case .cancelPending:
+            clearPendingModel()
+            Toast.shared.show(L10n.format(.pendingCancelled, Self.modelSizeName(name)))
+        case .downloadThenSwitch:
+            // The model in use is not touched, so also while recording.
+            pendingModel = name
+            pendingPaused = false
+            retryAttempt = 0
+            saveModelChoice()
+            if downloadingModel && activeDownloader?.isCancelled == true { restartPendingWhenStopped = true }
+            startPendingDownload()
+            refreshBackgroundDownloadItem()
+            Toast.shared.show(L10n.format(.pendingStarted, Self.modelSizeName(name)))
+        case .reload, .switchNow:
+            guard case .idle = mode else { flashStatusText(L10n.text(.modelSwitchBusy)); return }
+            guard !hasPendingTranscriptions else { flashStatusText(L10n.text(.modelSwitchPending)); return }
+            switchTo(name)
+        }
+    }
+
+    /// Complete on this Mac and not known to be damaged.
+    private func modelOnDisk(_ name: String) -> Bool {
+        guard let resources = Bundle.main.resourceURL,
+              let manifest = try? ModelLocator.bundledManifest(resources: resources, name: name) else { return false }
+        return ModelLocator.loadable(resources: resources, manifest: manifest,
+                                     damaged: damagedModels.contains(name)) != nil
+    }
+
+    private var selectedModelUsable: Bool {
+        ModelHandover.selectedUsable(ready: ready, onDisk: modelOnDisk(selectedModel),
+                                     exited: daemonHasExited, damaged: modelDamaged)
+    }
+
+    /// Keep the choice for the next launch (ModelHandover.saved).
+    private func saveModelChoice() {
+        guard modelRoot != nil else { return }  // development build: no choice
+        let saved = ModelHandover.saved(selected: selectedModel, fallback: fallbackModel,
+                                        pending: pendingModel, paused: pendingPaused)
+        UserDefaults.standard.set(saved.selected, forKey: ModelChoice.defaultsKey)
+        if let pending = saved.pending {
+            UserDefaults.standard.set(pending, forKey: ModelChoice.pendingKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: ModelChoice.pendingKey)
+        }
+    }
+
+    /// Make `name` the selected model and load it now. The one that worked
+    /// until now is remembered until it has loaded.
+    private func switchTo(_ name: String) {
+        announceSwitch = name != selectedModel && modelOnDisk(name)
+        fallbackModel = ModelHandover.fallback(target: name, selected: selectedModel,
+                                               selectedUsable: selectedModelUsable, fallback: fallbackModel)
         selectedModel = name
-        UserDefaults.standard.set(name, forKey: ModelChoice.defaultsKey)
+        clearPendingModel()
         buildModelMenu()
         switchModel()
+    }
+
+    /// The worker has loaded the selected model: it is the choice from now on.
+    private func selectedModelLoaded() {
+        if fallbackModel != nil {
+            fallbackModel = nil
+            saveModelChoice()
+        }
+        if announceSwitch { Toast.shared.show(L10n.format(.switched, Self.modelSizeName(selectedModel))) }
+        announceSwitch = false
+        // A repair or a relaunch stopped the pending model's download.
+        if backgroundStop == nil && handoverTimer == nil { startPendingDownload() }
+    }
+
+    /// The selected model cannot be loaded: load the one that worked before
+    /// it. False if there is none.
+    private func goBackToPreviousModel() -> Bool {
+        guard let previous = fallbackModel else { return false }
+        let failed = selectedModel
+        NSLog("VoiceInput: %@ did not load; going back to %@", failed, previous)
+        fallbackModel = nil
+        announceSwitch = false
+        selectedModel = previous
+        clearPendingModel()
+        switchModel()
+        buildModelMenu()
+        Toast.shared.show(L10n.format(.switchFailed, Self.modelSizeName(failed), Self.modelSizeName(previous)))
+        // Damaged files: choosing it again must download them, not load
+        // them once more.
+        guard let resources = Bundle.main.resourceURL,
+              let manifest = try? ModelLocator.bundledManifest(resources: resources, name: failed),
+              let directory = ModelLocator.existing(resources: resources, manifest: manifest),
+              !directory.path.hasPrefix(resources.path + "/") else { return true }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let damaged = ModelLocator.damagedFiles(directory, manifest: manifest)
+            guard !damaged.isEmpty else { return }
+            NSLog("VoiceInput: damaged model files in %@: %@", directory.path, damaged.joined(separator: ", "))
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.selectedModel != failed else { return }
+                self.damagedModels.insert(failed)
+                self.buildModelMenu()
+                Toast.shared.show(L10n.format(.switchedModelDamaged, Self.modelSizeName(failed)))
+            }
+        }
+        return true
+    }
+
+    /// Download the pending model in the background, or go on with it.
+    private func startPendingDownload() {
+        guard let name = pendingModel, !pendingPaused, !downloadingModel, !relaunching,
+              let resources = Bundle.main.resourceURL else { return }
+        if modelOnDisk(name) { switchToPendingWhenIdle(); return }
+        let base = DaemonResources.resolve(resourcePath: Bundle.main.resourcePath, projectDir: projectDir)
+        startModelDownload(resources: resources, name: name, base: base, showWindow: false)
+    }
+
+    /// The pending model is on this Mac: switch to it, once nothing is being
+    /// recorded or transcribed.
+    private func switchToPendingWhenIdle() {
+        guard let name = pendingModel else { return }
+        var idle = false
+        if case .idle = mode { idle = true }
+        if ModelHandover.mayTakeOver(idle: idle, tapPending: graceTimer != nil,
+                                     transcriptionsPending: hasPendingTranscriptions, relaunching: relaunching) {
+            switchTo(name)
+        } else if handoverTimer == nil {
+            let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in self?.switchToPendingWhenIdle() }
+            RunLoop.main.add(timer, forMode: .common)
+            handoverTimer = timer
+        }
+    }
+
+    /// No model is pending any more. Its download, if one runs, goes on.
+    private func clearPendingModel() {
+        pendingModel = nil
+        pendingPaused = false
+        restartPendingWhenStopped = false
+        handoverTimer?.invalidate(); handoverTimer = nil
+        if let context = downloadContext, context.1 != selectedModel, retryDeadline != nil {
+            stopRetryTimer()
+            downloadWindow.showFailed(model: Self.modelDisplayName(context.1),
+                                      reason: downloadFailureReason ?? "", retryIn: nil)
+        }
+        saveModelChoice()
+        refreshBackgroundDownloadItem()
+    }
+
+    private func stopRetryTimer() {
+        retryTimer?.invalidate(); retryTimer = nil
+        retryDeadline = nil
+    }
+
+    /// A failed download of the selected model waits for its next try.
+    private var foregroundRetryWaiting: Bool {
+        retryDeadline != nil && downloadContext?.1 == selectedModel
     }
 
     /// Stop the current daemon and load the selected model. What happens to
@@ -807,11 +1207,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // A download already told to stop (Cancel Download) is not kept or
         // followed: wait for it to end, then load the selected model.
         if downloadingModel && activeDownloader?.isCancelled == true { switchWaitingForDownload = true }
-        let resources = Bundle.main.resourceURL
-        let targetOnDisk = resources.flatMap { resources in
-            (try? ModelLocator.bundledManifest(resources: resources, name: selectedModel))
-                .flatMap { ModelLocator.existing(resources: resources, manifest: $0) }
-        } != nil
+        let targetOnDisk = modelOnDisk(selectedModel)
         let running = downloadingModel && !switchWaitingForDownload ? downloadContext?.1 : nil
         let action = ModelSwitch.action(target: selectedModel, targetOnDisk: targetOnDisk, downloading: running)
         modelGeneration += 1
@@ -827,6 +1223,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         retireDaemon()
         ready = false
         daemonHasExited = false
+        modelDamaged = false
+        repairQueued = false
         refreshPermissionMenu()
         switch action {
         case .load:
@@ -887,7 +1285,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if seconds == 0 {
             retryModelDownload(automatic: true)
         } else {
-            setStatusText(L10n.format(.downloadRetry, seconds))
+            // The pending model's failure is on its own menu line.
+            if foregroundRetryWaiting { setStatusText(L10n.format(.downloadRetry, seconds)) }
             if let context = downloadContext {
                 downloadWindow.showFailed(model: Self.modelDisplayName(context.1),
                                           reason: downloadFailureReason ?? "", retryIn: seconds)
@@ -916,7 +1315,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             (ready && blocked ? L10n.text(.useAfterAuthorization) : displayedStatus)
         // Clickable while downloading (reopens the window) and after a
         // failure or cancel (downloads again).
-        let clickable = foregroundDownloading || retryDeadline != nil || downloadSpaceError || downloadCancelled
+        let clickable = (foregroundDownloading || foregroundRetryWaiting || downloadSpaceError || downloadCancelled || modelDamaged)
+            && !repairQueued
+        modelRoot?.title = ready ? L10n.format(.modelMenuUsing, Self.modelSizeName(selectedModel)) : L10n.text(.modelMenu)
         readyItem.target = clickable ? self : nil
         readyItem.action = clickable ? #selector(statusLineClicked) : nil
         switch mode {
@@ -927,7 +1328,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // Push-to-talk requests still unanswered (or still being taken)
             // keep the "working" icon.
             if foregroundDownloading || daemon.hasPendingRecordings || micEngine.stopsPending ||
-                displayedStatus == L10n.text(.loading) || displayedStatus == L10n.text(.checking) {
+                [L10n.Key.loading, .checking, .serviceRestarting, .repairWaiting].contains(where: { displayedStatus == L10n.text($0) }) {
                 setIcon("working")
             } else {
                 setIcon(micEngine.isWedged || tapNeedsRestart || blocked && ready || !ready ? "error" : "idle")
@@ -1316,15 +1717,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // A CoreAudio call stuck on the audio queue must not hold up quitting:
     // a quick teardown gets a moment to finish, a stuck call does not.
     func applicationWillTerminate(_ notification: Notification) {
+        // Recordings sent and not answered can get no text now: keep them
+        // (a later launch recovers the ones still being written, see
+        // LeftoverRecordings).
+        var tally = KeepTally()
+        for target in [daemon] + retiredDaemons { tally = tally + target.shutDownForQuit() }
+        for (_, wav) in segmentWavs.sorted(by: { $0.key < $1.key }) { tally.add(FailedRecordings.keep(wav)) }
+        segmentWavs.removeAll()
+        if tally.total > 0 {
+            NSLog("VoiceInput: quitting: %d recording(s) not transcribed kept, %d could not be kept",
+                  tally.saved, tally.notSaved)
+        }
         if !recorder.waitForAudioQueue(timeout: 0.3) { _exit(0) }
     }
 
     private func handlePress() {
         switch mode {
         case .idle:
-            guard !relaunching else { return }
-            guard ready && !missingPermissions.contains(.microphone) else {
-                if foregroundDownloading { flashStatusText(L10n.text(.downloadingShort)) }
+            if let reason = BlockedPress.reason(blockedPressState) {
+                showBlockedPress(reason)
                 return
             }
             if let tapEnd = lastTapEnd, Date().timeIntervalSince(tapEnd) <= Tuning.doubleTapWindow {
@@ -1354,6 +1765,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // < debounce: ignored — a habitual double-tap exit must not drop
             // the in-flight trailing segment.
         }
+    }
+
+    /// What stands in the way of recording now, if anything (BlockedPress).
+    private var blockedPressState: BlockedPress.State {
+        BlockedPress.State(
+            ready: ready,
+            microphoneMissing: missingPermissions.contains(.microphone),
+            relaunching: relaunching,
+            repairQueued: repairQueued,
+            switchWaiting: switchWaitingForDownload,
+            downloadPercent: foregroundDownloading ? downloadPercent : nil,
+            downloadCancelled: downloadCancelled,
+            retrySeconds: foregroundRetryWaiting ? retryDeadline.map { Int(ceil($0.timeIntervalSinceNow)) } : nil,
+            diskFull: downloadSpaceError,
+            modelDamaged: modelDamaged,
+            appIncomplete: [L10n.Key.manifestError, .bundledIncomplete].contains { displayedStatus == L10n.text($0) },
+            workerExited: daemonHasExited)
+    }
+
+    /// Says on screen why this press does not record. Only a floating
+    /// message: the menu bar keeps its icon and its first menu line.
+    private func showBlockedPress(_ reason: BlockedPress.Reason) {
+        guard BlockedPress.shows(reason, last: lastBlockedPress, onScreen: Toast.shared.current) else { return }
+        let text = BlockedPress.message(reason)
+        lastBlockedPress = (reason, text)
+        Toast.shared.show(text)
     }
 
     private func handleRelease() {
@@ -1506,8 +1943,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// The press's mic did not start: end it like a failed start always
-    /// did (error icon, and the error sound while the key is still down;
-    /// no recording state left behind). Stuck in CoreAudio: the menu's
+    /// did (error icon, and the error sound and a floating message while the
+    /// key is still down; no recording state left behind). Stuck in CoreAudio: the menu's
     /// first line says so (updateDisplayedStatus).
     private func micStartFailed(notResponding: Bool, keyDown: Bool) {
         startCueTimer?.invalidate(); startCueTimer = nil
@@ -1521,6 +1958,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if notResponding { updateDisplayedStatus() }
         setIcon("error")
         if keyDown { Sounds.error() }
+        if let reason = BlockedPress.micFailure(notResponding: notResponding, keyDown: keyDown) {
+            showBlockedPress(reason)
+        }
     }
 
     private func stopPTT() {
@@ -1551,7 +1991,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func transcribeRecording(_ recording: (String, Double)?) {
         guard let (path, duration) = recording else { showIdleIconIfIdle(); return }
         guard duration >= minDuration else { PTTRecordings.remove(path); showIdleIconIfIdle(); return }
-        if !daemon.transcribe(wavPath: path, language: language) { showIdleIconIfIdle() }
+        if case .notSent(let kept) = daemon.transcribe(wavPath: path, language: language) {
+            // Not sent (the worker is gone): the WAV was kept if it could be.
+            showIdleIconIfIdle()
+            var tally = KeepTally()
+            tally.add(kept)
+            showTranscriptionFailed(tally)
+        }
     }
 
     /// What a stop that takes the audio ends.
@@ -1638,6 +2084,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         mode = .locked
         sentOrder.removeAll(); pendingIds.removeAll()
         segmentTexts.removeAll(); segmentWavs.removeAll()
+        lostTally = KeepTally()
+        sessionWorkerLost = nil
         // Live-paste session setup: the frontmost app at lock entry is the
         // session's paste target; the clipboard is snapshotted once, restored
         // at session end (R4.1 session-level clipboard strategy).
@@ -1685,9 +2133,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func sendSegment(_ path: String) {
         // A stale delivery after the session already finished must not leak an
-        // id into the next session's bookkeeping. Keep the WAV for salvage.
-        if case .idle = mode {
-            NSLog("VoiceInput: dropped segment delivered after session end; WAV kept: %@", path)
+        // id into the next session's bookkeeping: its WAV goes to
+        // FailedRecordings, and the user is told.
+        guard isSessionActive else {
+            keepLateSegment(path, what: "segment delivered after the session ended")
+            return
+        }
+        // The worker ended during this session: nothing is sent (not to the
+        // restarted one either); the WAV is kept and counted.
+        if sessionWorkerLost != nil {
+            let kept = FailedRecordings.keep(path)
+            lostTally.add(kept)
+            NSLog("VoiceInput: segment after the worker exit %@: %@", kept == nil ? "not kept" : "kept", kept?.path ?? path)
             return
         }
         let id = nextSegmentId
@@ -1698,10 +2155,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !daemon.transcribe(wavPath: path, language: language, id: id) {
             // Not sent (daemon gone): no answer will come, so stop waiting
             // for it. Like a segment missing at finalize, its WAV is kept.
-            NSLog("VoiceInput: segment %d not sent; WAV kept: %@", id, path)
+            let kept = FailedRecordings.keep(path)
+            lostTally.add(kept)
+            NSLog("VoiceInput: segment %d not sent; WAV %@: %@", id, kept == nil ? "not kept" : "kept", kept?.path ?? path)
             pendingIds.remove(id)
             segmentWavs.removeValue(forKey: id)
         }
+    }
+
+    /// A segment WAV (a VAD cut or a tail) that arrived after its session
+    /// ended (aborted, timed out): no text will come for it. Kept in
+    /// FailedRecordings, and the user told it was not transcribed.
+    private func keepLateSegment(_ path: String, what: String) {
+        let kept = FailedRecordings.keep(path)
+        NSLog("VoiceInput: %@; WAV %@: %@", what, kept == nil ? "not kept" : "kept", kept?.path ?? path)
+        var tally = KeepTally()
+        tally.add(kept)
+        Toast.shared.show(Self.lostSegmentsText(tally))
+    }
+
+    /// "N segments were not transcribed; recordings kept" or the variant
+    /// saying how many could not be kept.
+    private static func lostSegmentsText(_ tally: KeepTally) -> String {
+        tally.notSaved == 0 ? L10n.format(.segmentsLost, tally.total)
+                            : L10n.format(.segmentsLostNotSaved, tally.total, tally.notSaved)
     }
 
     /// Route a transcribed segment: live paste if the target app is frontmost
@@ -1764,11 +2241,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// The trailing segment was taken (nil: it held no speech) by `stop`
-    /// (nil: on the main thread, no engine ran). Dropped if the session it
-    /// ends is over already (aborted, daemon exited); the WAV stays.
+    /// (nil: on the main thread, no engine ran). If the session it ends is
+    /// over already (aborted), the WAV goes to FailedRecordings.
     private func trailingTaken(_ trailing: String?, stop: Int?) {
         guard case .finalizing = mode, stop == trailingStop else {
-            if let trailing { NSLog("VoiceInput: dropped trailing segment taken after session end; WAV kept: %@", trailing) }
+            if let trailing { keepLateSegment(trailing, what: "trailing segment taken after the session ended") }
             return
         }
         trailingStop = nil
@@ -1799,21 +2276,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         trailingStop = nil
         mode = .idle
         if let reason = reason, !pendingIds.isEmpty {
-            let kept = pendingIds.sorted().map { "\($0): \(segmentWavs[$0] ?? "?")" }
-            NSLog("VoiceInput: %@ — missing segments kept on disk: %@", reason, kept.joined(separator: ", "))
-            // A late daemon response must not delete a WAV we just promised to keep.
-            for id in pendingIds { segmentWavs.removeValue(forKey: id) }
             // Stop counting them as pending in the daemon too, or a model
-            // switch stays blocked; their late answers are dropped there.
+            // switch stays blocked; the worker skips those it has not
+            // started, and late answers are dropped there.
             daemon.abandon(segments: pendingIds)
+            // A late answer must not delete a WAV we just promised to keep.
+            let kept = pendingIds.sorted().map { id -> String in
+                let wav = segmentWavs.removeValue(forKey: id)
+                let keptAt = wav.flatMap { FailedRecordings.keep($0) }
+                lostTally.add(keptAt)
+                return "\(id): \(keptAt.map { "kept \($0.path)" } ?? "not kept \(wav ?? "?")")"
+            }
+            NSLog("VoiceInput: %@ — missing segments: %@", reason, kept.joined(separator: ", "))
         }
+        // Say once that part of the session has no text (and whether the
+        // audio could be kept); after a worker crash, that the session ended
+        // and when to press again.
+        var notes: [String] = []
+        if let ended = sessionWorkerLost { notes.append(L10n.text(ended)) }
+        if lostTally.total > 0 { notes.append(Self.lostSegmentsText(lostTally)) }
+        if !notes.isEmpty { Toast.shared.show(notes.joined(separator: L10n.chinese ? "。" : ". ")) }
+        lostTally = KeepTally()
+        sessionWorkerLost = nil
         if let observer = activationObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
             activationObserver = nil
         }
         // After a daemon-exit finalize ready is false: beginFinalize showed
         // "finishing", so put the exit title back.
-        if ready { setStatus(.ready) } else if daemonHasExited { setStatusText(L10n.format(.daemonExited, self.daemonExitStatus)) }
+        if ready { setStatus(.ready) }
+        else if daemonHasExited { setStatusText(L10n.format(.daemonExited, self.daemonExitStatus)) }
+        else if announceRestartWhenReady { setStatus(.serviceRestarting) }
         // A push-to-talk request sent before the session may still be running.
         showIdleIconIfIdle()
         // Remaining backlog: paste only if the target app is frontmost;
@@ -1869,7 +2362,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // that session owns the icon then.
         showIdleIconIfIdle()
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty else {
+            // Silence (or nothing the model could make out), not a failure.
+            if case .idle = mode { flashStatusText(L10n.text(.noSpeech)) }
+            return
+        }
         pasteQueue.async { [weak self] in
             if !Paster.paste(trimmed) {
                 DispatchQueue.main.async { self?.showClipboardOnly() }
@@ -2032,7 +2529,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         buildInterfaceLanguageMenu()
         micRoot.title = L10n.text(.micMenu)
         buildMicMenu()
-        modelRoot?.title = L10n.text(.modelMenu)
         buildModelMenu()
         historyRoot.title = L10n.text(.history)
         refreshHistory(History.load())
@@ -2049,6 +2545,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 // with CGPreflightListenEventAccess, which only reads); otherwise, with
 // Accessibility on, it tries the tap itself. With neither, nothing is
 // attempted, so no system dialog comes up.
+// The transcription worker the app starts (see TranscriptionWorker): no UI,
+// no AppKit. Checked before anything else runs.
+if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == TranscriptionWorker.argument {
+    TranscriptionWorker.run(Array(CommandLine.arguments.dropFirst(2)))
+}
+
+// Transcription self-test (see TranscriptionSelfTest): no UI.
+if let index = CommandLine.arguments.firstIndex(of: TranscriptionSelfTest.argument) {
+    TranscriptionSelfTest.run(Array(CommandLine.arguments[(index + 1)...]))
+}
+
 if CommandLine.arguments.contains(PermissionRelaunch.statusArgument) {
     let abilities = PermissionRelaunch.Abilities(
         microphone: AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
@@ -2058,8 +2565,8 @@ if CommandLine.arguments.contains(PermissionRelaunch.statusArgument) {
     exit(0)
 }
 
-// A write to the daemon's stdin after it exited must fail with EPIPE
-// (handled in Daemon), not kill the app.
+// A write to a pipe whose reader exited (the permission check process) must
+// fail with EPIPE, not kill the app.
 signal(SIGPIPE, SIG_IGN)
 let app = NSApplication.shared
 let delegate = AppDelegate()

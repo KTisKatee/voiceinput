@@ -1,7 +1,8 @@
 import AppKit
 
-/// A short message at the top center of the screen, for when the text could
-/// only be copied to the clipboard: the menu-bar hint alone is easy to miss.
+/// A short message at the top center of the screen, for what the user must
+/// not miss (text only copied to the clipboard, a press that cannot record):
+/// the menu-bar hint alone is easy to miss.
 /// The panel never becomes key or takes focus, lets clicks through, and fades
 /// out by itself about 2.5 s later. Main thread only.
 final class Toast {
@@ -13,6 +14,8 @@ final class Toast {
     private let panel: NSPanel
     private let label = NSTextField(labelWithString: "")
     private var hideWork: DispatchWorkItem?
+    /// The message up now; nil once it starts to fade out.
+    private(set) var current: String?
 
     private init() {
         panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 200, height: 40),
@@ -49,6 +52,7 @@ final class Toast {
     /// starts again.
     func show(_ text: String) {
         hideWork?.cancel()
+        current = text
         layout(text)
         // A zero-length animation also stops a fade-out still running.
         NSAnimationContext.runAnimationGroup { context in
@@ -77,6 +81,7 @@ final class Toast {
 
     private func fadeOut() {
         hideWork = nil
+        current = nil
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = Self.fadeTime
             panel.animator().alphaValue = 0

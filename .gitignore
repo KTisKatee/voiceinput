@@ -10,6 +10,7 @@ native/VoiceInput.app/
 .codex-logs/
 dist*/
 vendor/wheels-macos14/
+vendor/mlx-metal/
 # Signing material must never be committed
 *.p12
 *.key

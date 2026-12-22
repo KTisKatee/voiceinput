@@ -1,5 +1,6 @@
 // Checks for the Foundation-only helpers in Sources/VoiceInput/Recordings.swift,
-// StartupPolicy.swift, L10n.swift and MicStart.swift. `swift test` cannot run without Xcode, so
+// StartupPolicy.swift, L10n.swift, MicStart.swift, RequestWriter.swift and
+// ModelDownloader.swift (ModelInstall). `swift test` cannot run without Xcode, so
 // tests/test_swift_helpers.py compiles this file together with them and runs
 // the result.
 // Exits 1 if any check fails.
@@ -37,22 +38,65 @@ check(PTTRecordings.ownerPID(ofFileName: "voiceinput-ptt-x-\(uuid).wav") == nil,
 check(PTTRecordings.ownerPID(ofFileName: "voiceinput-ptt-0-\(uuid).wav") == nil, "pid 0")
 check(PTTRecordings.ownerPID(ofFileName: "voiceinput-ptt-42-notauuid.wav") == nil, "bad uuid")
 
-// Startup cleanup removes only recordings whose owner is gone.
+// Segment names carry the pid too (new format); old ones are not ours.
+check(SegmentRecordings.fileName(pid: 42, session: "k3x9", index: 7) == "voiceinput-seg-42-k3x9-7.wav", "segment name")
+check(SegmentRecordings.ownerPID(ofFileName: "voiceinput-seg-42-k3x9-7.wav") == 42, "segment pid parses back")
+check(SegmentRecordings.ownerPID(ofFileName: "voiceinput-seg-abc-1.wav") == nil, "old segment name (no pid) is not touched")
+check(SegmentRecordings.ownerPID(ofFileName: "voiceinput-seg-42-K3X9-7.wav") == nil, "upper-case session is not generated")
+check(SegmentRecordings.ownerPID(ofFileName: "voiceinput-seg-42-k3x9-0.wav") == nil, "index 0 is not generated")
+check(SegmentRecordings.ownerPID(ofFileName: "voiceinput-seg-042-k3x9-1.wav") == nil, "padded pid is not generated")
+check(SegmentRecordings.ownerPID(ofFileName: "voiceinput-seg-42-k3x9-1.wav.tmp") == nil, "other suffix")
+
+// A launch recovers leftover recordings whose owner is gone into
+// FailedRecordings (never deletes them); live owners', foreign and old-format
+// files, and anything that is not a regular file, stay.
 let fm = FileManager.default
-let dead = PTTRecordings.newURL(in: temporary, pid: 111)
-let alive = PTTRecordings.newURL(in: temporary, pid: 222)
-let segment = temporary.appendingPathComponent("voiceinput-seg-abc-1.wav")
-let legacy = temporary.appendingPathComponent("voiceinput.wav")
-for url in [dead, alive, segment, legacy] { fm.createFile(atPath: url.path, contents: Data([1])) }
-let stale = PTTRecordings.stale(in: temporary, isAlive: { $0 == 222 })
-check(stale.map(\.lastPathComponent) == [dead.lastPathComponent], "only the dead owner's file is stale")
-for url in stale { PTTRecordings.remove(url.path) }
-check(!fm.fileExists(atPath: dead.path), "stale recording removed")
-check(fm.fileExists(atPath: alive.path), "live owner's recording kept")
-check(fm.fileExists(atPath: segment.path), "segment WAV kept")
-check(fm.fileExists(atPath: legacy.path), "legacy file kept")
+do {
+    let leftovers = temporary.appendingPathComponent("leftovers", isDirectory: true)
+    let failed = temporary.appendingPathComponent("leftovers-failed", isDirectory: true)
+    try? fm.createDirectory(at: leftovers, withIntermediateDirectories: true)
+    let dead = PTTRecordings.newURL(in: leftovers, pid: 111)
+    let alive = PTTRecordings.newURL(in: leftovers, pid: 222)
+    let deadSegment = leftovers.appendingPathComponent(SegmentRecordings.fileName(pid: 111, session: "ab12", index: 3))
+    let aliveSegment = leftovers.appendingPathComponent(SegmentRecordings.fileName(pid: 222, session: "ab12", index: 1))
+    let oldSegment = leftovers.appendingPathComponent("voiceinput-seg-abc-1.wav")
+    let legacy = leftovers.appendingPathComponent("voiceinput.wav")
+    let folder = PTTRecordings.newURL(in: leftovers, pid: 111)
+    for url in [dead, alive, deadSegment, aliveSegment, oldSegment, legacy] { fm.createFile(atPath: url.path, contents: Data([1])) }
+    try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
+    let stale = LeftoverRecordings.stale(in: leftovers, isAlive: { $0 == 222 })
+    check(Set(stale.map(\.lastPathComponent)) == [dead.lastPathComponent, deadSegment.lastPathComponent],
+          "only the dead owner's regular files are stale (\(stale.map(\.lastPathComponent)))")
+    let tally = LeftoverRecordings.recover(in: leftovers, into: failed, isAlive: { $0 == 222 })
+    check(tally == KeepTally(saved: 2, notSaved: 0), "two recovered (\(tally))")
+    let recovered = (try? fm.contentsOfDirectory(atPath: failed.path)) ?? []
+    check(recovered.contains { $0.hasSuffix(dead.lastPathComponent) }
+          && recovered.contains { $0.hasSuffix(deadSegment.lastPathComponent) }, "moved into FailedRecordings")
+    check(!fm.fileExists(atPath: dead.path) && !fm.fileExists(atPath: deadSegment.path), "moved, not copied")
+    for url in [alive, aliveSegment, oldSegment, legacy, folder] {
+        check(fm.fileExists(atPath: url.path), "left alone: \(url.lastPathComponent)")
+    }
+    // A folder that cannot be made: nothing is lost, it is counted as not saved.
+    let blocker = temporary.appendingPathComponent("leftovers-blocker")
+    fm.createFile(atPath: blocker.path, contents: Data([1]))
+    let another = PTTRecordings.newURL(in: leftovers, pid: 333)
+    fm.createFile(atPath: another.path, contents: Data([1]))
+    let blocked = LeftoverRecordings.recover(in: leftovers, into: blocker.appendingPathComponent("sub"), isAlive: { $0 != 333 })
+    check(blocked == KeepTally(saved: 0, notSaved: 1) && fm.fileExists(atPath: another.path),
+          "not recoverable: counted as not saved, file stays")
+}
 check(PTTRecordings.processIsAlive(getpid()), "this process is alive")
 PTTRecordings.remove(temporary.appendingPathComponent("missing.wav").path)  // no crash
+
+// What the user is told is counted from what keep() did.
+do {
+    var tally = KeepTally()
+    tally.add(URL(fileURLWithPath: "/kept.wav"))
+    tally.add(nil)
+    tally.add(URL(fileURLWithPath: "/kept2.wav"))
+    check(tally == KeepTally(saved: 2, notSaved: 1) && tally.total == 3, "tally counts results")
+    check(tally + KeepTally(saved: 1, notSaved: 1) == KeepTally(saved: 3, notSaved: 2), "tallies add up")
+}
 
 // Pending requests: push-to-talk answers come back in order.
 var pending = PendingTranscriptions()
@@ -161,6 +205,33 @@ check(!sending.isEmpty, "sent segment is pending")
 check(!sending.hasRecordings, "a pending segment is not a pending recording")
 sending.answered(segment: 21)
 check(sending.isEmpty, "segment answered")
+
+// A write that fails after the request was queued: the request stops being
+// pending, a segment the session still waits for is reported, an abandoned one
+// is not, and a request already gone (answered, exit) is not reported twice.
+do {
+    var late = PendingTranscriptions()
+    late.sent(recording: "/p.wav")
+    late.sent(recording: "/q.wav")
+    check(late.failed(recording: "/q.wav"), "a queued recording fails")
+    check(!late.failed(recording: "/q.wav"), "only once")
+    check(late.answeredRecording() == "/p.wav" && late.answeredRecording() == nil, "the other keeps its place")
+    late.sent(segment: 40)
+    late.sent(segment: 41)
+    late.abandon(segments: [41])
+    check(late.failed(segment: 40), "a wanted segment fails: tell the session")
+    check(!late.failed(segment: 41), "an abandoned one does not")
+    check(!late.failed(segment: 41) && !late.failed(segment: 99), "unknown ids are not reported")
+    check(late.isEmpty && late.abandoned.isEmpty, "nothing left")
+    late.sent(recording: "/r.wav")
+    _ = late.daemonExited()
+    check(!late.failed(recording: "/r.wav"), "after the exit took it: not reported again")
+    var recycled = PendingTranscriptions()
+    recycled.sent(segment: 50)
+    recycled.abandon(segments: [50])
+    recycled.forgetAbandoned()
+    check(recycled.abandoned.isEmpty && recycled.isEmpty, "a new worker forgets abandoned ids")
+}
 
 // hasRecordings (keeps the push-to-talk "working" icon) follows the queue.
 var icon = PendingTranscriptions()
@@ -1018,6 +1089,494 @@ do {
     }
     explore(MicStart(), used: [], depth: 5)
     check(bad == 0, "a stop's audio is used once, its fallback ends the wait, wedged exactly while one is stuck (\(bad) bad states)")
+}
+
+// Failed recordings are moved (not copied, not deleted) into their folder,
+// which keeps at most maxCount files and none older than maxAge.
+do {
+    let failedDir = temporary.appendingPathComponent("failed", isDirectory: true)
+    let source = temporary.appendingPathComponent("voiceinput-ptt-1-\(UUID().uuidString).wav")
+    fm.createFile(atPath: source.path, contents: Data([1, 2, 3]))
+    let now = Date(timeIntervalSince1970: 2_000_000_000)
+    let kept = FailedRecordings.keep(source.path, in: failedDir, now: now)
+    check(kept != nil && fm.fileExists(atPath: kept!.path), "failed recording kept")
+    check(!fm.fileExists(atPath: source.path), "failed recording moved, not copied")
+    check(kept?.lastPathComponent.hasSuffix(source.lastPathComponent) == true, "kept name ends with the original name")
+    check(FailedRecordings.keep(temporary.appendingPathComponent("missing.wav").path, in: failedDir) == nil,
+          "a missing file is not kept")
+    // Things in the folder that keep() did not make: never pruned.
+    let foreignFolder = failedDir.appendingPathComponent("20200101-000000-voiceinput-ptt-1-\(UUID().uuidString).wav")
+    try? fm.createDirectory(at: foreignFolder, withIntermediateDirectories: true)
+    let userFile = failedDir.appendingPathComponent("notes.wav")
+    fm.createFile(atPath: userFile.path, contents: Data([1]))
+    let link = failedDir.appendingPathComponent("20200101-000000-voiceinput-ptt-2-\(UUID().uuidString).wav")
+    try? fm.createSymbolicLink(at: link, withDestinationURL: userFile)
+    try? fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: userFile.path)
+    let foreign = Set([foreignFolder.lastPathComponent, userFile.lastPathComponent, link.lastPathComponent])
+    var extras: [String] = []
+    for i in 0..<(FailedRecordings.maxCount + 5) {
+        let extra = PTTRecordings.newURL(in: temporary, pid: Int32(1000 + i))
+        extras.append(extra.lastPathComponent)
+        fm.createFile(atPath: extra.path, contents: Data([1]))
+        FailedRecordings.keep(extra.path, in: failedDir, now: now.addingTimeInterval(Double(i + 1)))
+    }
+    var names = (try? fm.contentsOfDirectory(atPath: failedDir.path)) ?? []
+    let ours = names.filter { !foreign.contains($0) }
+    check(ours.count == FailedRecordings.maxCount, "at most maxCount kept (\(ours.count))")
+    check(!names.contains { $0.hasSuffix(source.lastPathComponent) }, "the oldest went first")
+    check(names.contains { $0.hasSuffix(extras.last!) }, "the newest stays")
+    check(foreign.isSubset(of: Set(names)), "folders, links and other files are not counted or pruned")
+    FailedRecordings.prune(in: failedDir, now: now.addingTimeInterval(FailedRecordings.maxAge + 100))
+    names = (try? fm.contentsOfDirectory(atPath: failedDir.path)) ?? []
+    check(Set(names) == foreign, "older than maxAge: ours removed, the rest left (\(names))")
+    check(FailedRecordings.isKeptName("20261222-101010-voiceinput-ptt-12-\(UUID().uuidString).wav"), "kept push-to-talk name")
+    check(FailedRecordings.isKeptName("20261222-101010-voiceinput-seg-12-ab3-4.wav"), "kept segment name")
+    check(FailedRecordings.isKeptName("20261222-101010-voiceinput-seg-ab3-4.wav"), "kept old segment name")
+    check(!FailedRecordings.isKeptName("20261222-101010-other.wav"), "other recordings")
+    check(!FailedRecordings.isKeptName("2026122-101010-voiceinput-ptt-1-x.wav"), "bad date")
+    check(!FailedRecordings.isKeptName("20261222-101010-voiceinput-ptt-1/x.wav"), "no path separators")
+    check(!FailedRecordings.isKeptName("20261222-101010-voiceinput-ptt-.wav"), "empty name")
+    let unwritable = temporary.appendingPathComponent("file-not-dir")
+    fm.createFile(atPath: unwritable.path, contents: Data([1]))
+    let stays = temporary.appendingPathComponent("stays.wav")
+    fm.createFile(atPath: stays.path, contents: Data([1]))
+    check(FailedRecordings.keep(stays.path, in: unwritable.appendingPathComponent("sub")) == nil
+          && fm.fileExists(atPath: stays.path), "folder cannot be made: the recording stays where it was")
+}
+
+// Answer deadlines: only the oldest request is timed, from when the worker
+// could start on it.
+do {
+    let t0 = Date(timeIntervalSince1970: 1000)
+    var clock = RequestClock()
+    clock.sent(.recording("/a.wav"), budget: 10, now: t0)
+    check(!clock.overdue(now: t0.addingTimeInterval(1000)), "not timed before the worker is ready")
+    clock.becameReady(now: t0.addingTimeInterval(5))
+    check(!clock.overdue(now: t0.addingTimeInterval(15)), "budget counts from ready")
+    check(clock.overdue(now: t0.addingTimeInterval(15.5)), "overdue past the budget")
+    clock.sent(.segment(1), budget: 3, now: t0.addingTimeInterval(6))
+    clock.answered(.recording("/a.wav"), now: t0.addingTimeInterval(14))
+    check(!clock.overdue(now: t0.addingTimeInterval(16.9)), "the next one counts from the answer before it")
+    check(clock.overdue(now: t0.addingTimeInterval(17.1)), "and has its own budget")
+    clock.answered(.segment(1), now: t0.addingTimeInterval(17))
+    check(clock.isEmpty && !clock.overdue(now: t0.addingTimeInterval(1000)), "nothing pending: never overdue")
+    clock.sent(.segment(2), budget: 1, now: t0.addingTimeInterval(100))
+    check(clock.overdue(now: t0.addingTimeInterval(101.5)), "sent after ready: counts from the send")
+    clock.answered(.segment(99), now: t0.addingTimeInterval(101))
+    check(clock.queue.count == 1, "an unknown answer changes nothing")
+    clock.reset()
+    check(clock.isEmpty && clock.headSince == nil, "reset clears")
+
+    // Abandoned requests: the compute budget is not what bounds them; once
+    // abandoned, the one the worker is on gets `grace`, counted from when it
+    // was abandoned or from when the worker could start on it, whichever is
+    // later. Not while the worker is not ready.
+    var waiting = RequestClock()
+    waiting.sent(.segment(1), budget: 100, now: t0)
+    waiting.sent(.recording("/b.wav"), budget: 100, now: t0)
+    waiting.abandon([.segment(1)], now: t0.addingTimeInterval(1))
+    check(!waiting.abandonedHeadOverdue(grace: 5, now: t0.addingTimeInterval(60)), "not ready: never overdue")
+    waiting.becameReady(now: t0.addingTimeInterval(10))
+    check(!waiting.abandonedHeadOverdue(grace: 5, now: t0.addingTimeInterval(14.9)), "grace from ready (later)")
+    check(waiting.abandonedHeadOverdue(grace: 5, now: t0.addingTimeInterval(15.1)), "past the grace")
+    check(!waiting.overdue(now: t0.addingTimeInterval(15.1)), "the compute budget is still far")
+    waiting.answered(.segment(1), now: t0.addingTimeInterval(16))
+    check(waiting.abandonedAt.isEmpty, "an answer forgets the abandonment")
+    check(!waiting.abandonedHeadOverdue(grace: 5, now: t0.addingTimeInterval(100)), "a wanted head is never abandoned-overdue")
+    waiting.sent(.segment(2), budget: 100, now: t0.addingTimeInterval(20))
+    waiting.abandon([.segment(2), .segment(77)], now: t0.addingTimeInterval(30))
+    check(waiting.abandonedAt.keys.count == 1, "only queued requests can be abandoned")
+    check(!waiting.abandonedHeadOverdue(grace: 5, now: t0.addingTimeInterval(34)), "behind a wanted head: not timed")
+    waiting.answered(.recording("/b.wav"), now: t0.addingTimeInterval(32))
+    check(!waiting.abandonedHeadOverdue(grace: 5, now: t0.addingTimeInterval(36.9)), "head since 32, abandoned at 30")
+    check(waiting.abandonedHeadOverdue(grace: 5, now: t0.addingTimeInterval(37.1)), "grace from when it became the head")
+    var running = RequestClock()
+    running.becameReady(now: t0)
+    running.sent(.segment(5), budget: 100, now: t0)
+    running.abandon([.segment(5)], now: t0.addingTimeInterval(10))
+    check(!running.abandonedHeadOverdue(grace: 5, now: t0.addingTimeInterval(14.9)), "grace from the abandonment (later)")
+    check(running.abandonedHeadOverdue(grace: 5, now: t0.addingTimeInterval(15.1)), "then overdue")
+    waiting.restart()
+    waiting.sent(.segment(3), budget: 1, now: t0.addingTimeInterval(40))
+    check(!waiting.overdue(now: t0.addingTimeInterval(100)), "after restart nothing is timed before ready")
+    check(RequestClock.budget(audioSeconds: 30) == 90, "budget: 60 s plus the audio length")
+    let wav = temporary.appendingPathComponent("ten-seconds.wav")
+    fm.createFile(atPath: wav.path, contents: Data(count: 44 + 320_000))
+    check(abs(RequestClock.audioSeconds(wavPath: wav.path) - 10) < 0.001, "audio length from the WAV size")
+    check(RequestClock.audioSeconds(wavPath: "/nonexistent.wav") == 0, "missing WAV: zero")
+}
+
+// The worker's stdin writer: the main thread never waits on the pipe, a full
+// backlog refuses at once, and a pipe whose reader is gone fails every
+// queued line through onFailure, on the main queue, in order.
+do {
+    signal(SIGPIPE, SIG_IGN)
+    let pipe = Pipe()
+    let writer = RequestWriter(handle: pipe.fileHandleForWriting, maxBacklog: 8)
+    var failed: [RequestClock.Key] = []
+    writer.onFailure = { failed.append($0) }
+    let big = Data(repeating: 0x41, count: 40_000)  // two fill the pipe
+    let start = Date()
+    var accepted = 0
+    for i in 0..<20 where writer.send(big, tag: .segment(i)) { accepted += 1 }
+    check(Date().timeIntervalSince(start) < 0.5, "sends never block on a full pipe")
+    check(accepted == 8, "the backlog is bounded (\(accepted) accepted)")
+    // The reader goes away: the stuck write and the rest fail.
+    try? pipe.fileHandleForReading.close()
+    let deadline = Date().addingTimeInterval(5)
+    while failed.count < 7 && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+    RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+    check(failed.count >= 7 && failed.count <= 8, "queued lines fail once the reader is gone (\(failed.count))")
+    check(failed == failed.sorted { a, b in
+        if case .segment(let x) = a, case .segment(let y) = b { return x < y }
+        return false
+    }, "failures come in order")
+    check(writer.broken && writer.backlog == 0, "broken, nothing left queued")
+    check(!writer.send(Data("x".utf8), tag: .segment(99)), "a broken writer refuses")
+
+    // A reader that reads: every line arrives, nothing fails.
+    let good = Pipe()
+    let fine = RequestWriter(handle: good.fileHandleForWriting)
+    var fineFailures = 0
+    fine.onFailure = { _ in fineFailures += 1 }
+    for i in 0..<5 { check(fine.send(Data("{\"n\":\(i)}".utf8), tag: .segment(i)), "line \(i) queued") }
+    check(!fine.send(Data("x".utf8), tag: nil) || true, "control line")
+    fine.close()
+    check(!fine.send(Data("late".utf8), tag: .segment(9)), "closed: refused")
+    let text = String(decoding: good.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+    check(text.hasPrefix("{\"n\":0}\n{\"n\":1}\n") && text.split(separator: "\n").count == 6, "lines written in order, then EOF")
+    check(fineFailures == 0 && fine.backlog == 0, "no failures")
+}
+
+// Installing a downloaded model never leaves no model folder: the old one
+// is moved aside, the new one moved in, the old one removed; if the move in
+// fails the old one is put back; an aside left by a crash is recovered.
+do {
+    let models = temporary.appendingPathComponent("models", isDirectory: true)
+    let final = models.appendingPathComponent("M", isDirectory: true)
+    let partial = models.appendingPathComponent("M.partial", isDirectory: true)
+    func make(_ dir: URL, _ content: String) {
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        fm.createFile(atPath: dir.appendingPathComponent("weights").path, contents: Data(content.utf8))
+    }
+    func content(_ dir: URL) -> String? {
+        (try? Data(contentsOf: dir.appendingPathComponent("weights"))).map { String(decoding: $0, as: UTF8.self) }
+    }
+    func entries() -> [String] { ((try? fm.contentsOfDirectory(atPath: models.path)) ?? []).sorted() }
+    make(final, "old"); make(partial, "new")
+    do { try ModelInstall.install(partial, as: final) } catch { check(false, "install: \(error)") }
+    check(content(final) == "new" && entries() == ["M"], "replaced, nothing left aside (\(entries()))")
+
+    make(partial, "newer")
+    var calls = 0
+    let failingMove: (URL, URL) throws -> Void = { from, to in
+        calls += 1
+        if calls == 2 { throw CocoaError(.fileWriteOutOfSpace) }   // moving the new one in
+        try fm.moveItem(at: from, to: to)
+    }
+    var threw = false
+    do { try ModelInstall.install(partial, as: final, move: failingMove) } catch { threw = true }
+    check(threw && content(final) == "new", "the move in failed: the old model is back")
+    check(content(partial) == "newer" && entries() == ["M", "M.partial"], "nothing else changed (\(entries()))")
+
+    // A process that died between the two moves: no model folder, an aside.
+    let aside = models.appendingPathComponent(".M.old-\(UUID().uuidString)", isDirectory: true)
+    try? fm.moveItem(at: final, to: aside)
+    ModelInstall.recoverAside(final)
+    check(content(final) == "new" && !fm.fileExists(atPath: aside.path), "an aside is put back")
+    let stray = models.appendingPathComponent(".M.old-\(UUID().uuidString)", isDirectory: true)
+    make(stray, "older")
+    let foreign = models.appendingPathComponent(".M.old-keep-me", isDirectory: true)
+    make(foreign, "x")
+    ModelInstall.recoverAside(final)
+    check(content(final) == "new" && !fm.fileExists(atPath: stray.path), "with a model folder, an aside is removed")
+    check(fm.fileExists(atPath: foreign.path), "names not made by install are left")
+    make(final.deletingLastPathComponent().appendingPathComponent("Fresh.partial"), "first")
+    let fresh = models.appendingPathComponent("Fresh", isDirectory: true)
+    do { try ModelInstall.install(models.appendingPathComponent("Fresh.partial"), as: fresh) } catch { check(false, "\(error)") }
+    check(content(fresh) == "first", "first install: no old folder")
+}
+
+// A repair asked for while another model downloads waits for that download
+// to stop instead of being dropped; choosing the selected model again loads
+// it when nothing is running for it.
+do {
+    let a = "Qwen3-ASR-0.6B-MLX-8bit", b = "Qwen3-ASR-1.7B-MLX-8bit"
+    check(ModelRepair.action(target: b, downloading: nil) == .start, "nothing downloading: repair now")
+    check(ModelRepair.action(target: b, downloading: a) == .stopOtherDownloadFirst, "another model downloading: stop it first")
+    check(ModelRepair.action(target: b, downloading: b) == .followDownload, "its own download: show it")
+    check(ModelRepair.reselectLoads(ready: false, workerRunning: false, downloadingIt: false, switchWaiting: false),
+          "no worker, nothing downloading: re-choosing loads it")
+    check(!ModelRepair.reselectLoads(ready: true, workerRunning: true, downloadingIt: false, switchWaiting: false), "running: nothing")
+    check(!ModelRepair.reselectLoads(ready: false, workerRunning: true, downloadingIt: false, switchWaiting: false), "loading: nothing")
+    check(!ModelRepair.reselectLoads(ready: false, workerRunning: false, downloadingIt: true, switchWaiting: false), "downloading: nothing")
+    check(!ModelRepair.reselectLoads(ready: false, workerRunning: false, downloadingIt: false, switchWaiting: true), "waiting for a stop: nothing")
+}
+
+// Choosing a model that needs a download while the one in use works.
+do {
+    let small = "Qwen3-ASR-0.6B-MLX-8bit", large = "Qwen3-ASR-1.7B-MLX-8bit"
+    typealias H = ModelHandover
+    func choose(_ target: String, pending: String? = nil, onDisk: Bool = false, usable: Bool = true, reloads: Bool = false) -> H.Choice {
+        H.choose(target: target, selected: small, pending: pending, targetOnDisk: onDisk, selectedUsable: usable, reloads: reloads)
+    }
+    // 1. The model in use goes on.
+    check(choose(large) == .downloadThenSwitch, "needs a download: the one in use works on")
+    check(choose(large, onDisk: true) == .switchNow, "on this Mac: switch now")
+    check(choose(large, usable: false) == .switchNow, "nothing usable: download it as the selected one")
+    check(choose(small) == .nothing, "the model in use again, nothing pending")
+    // 4. Back to the model in use.
+    check(choose(small, pending: large) == .cancelPending, "the model in use again: no switch")
+    check(choose(small, pending: large, reloads: true) == .reload, "its worker is gone: load it again")
+    check(H.selectedUsable(ready: true, onDisk: false, exited: false, damaged: false), "ready")
+    check(H.selectedUsable(ready: false, onDisk: true, exited: false, damaged: false), "still loading")
+    check(!H.selectedUsable(ready: false, onDisk: false, exited: false, damaged: false), "still downloading")
+    check(!H.selectedUsable(ready: false, onDisk: true, exited: true, damaged: false), "its worker is gone")
+    check(!H.selectedUsable(ready: false, onDisk: true, exited: false, damaged: true), "damaged")
+
+    // 2. Downloaded: takes over only when nothing would be lost.
+    check(H.afterDownload(model: large, pending: large, ended: .downloaded) == .switchWhenIdle, "downloaded: switch")
+    check(H.afterDownload(model: large, pending: nil, ended: .downloaded) == .offer, "switch cancelled meanwhile: only offered")
+    check(H.mayTakeOver(idle: true, tapPending: false, transcriptionsPending: false, relaunching: false), "idle: switch")
+    check(!H.mayTakeOver(idle: false, tapPending: false, transcriptionsPending: false, relaunching: false), "recording")
+    check(!H.mayTakeOver(idle: true, tapPending: true, transcriptionsPending: false, relaunching: false), "between two taps")
+    check(!H.mayTakeOver(idle: true, tapPending: false, transcriptionsPending: true, relaunching: false), "transcribing")
+    check(!H.mayTakeOver(idle: true, tapPending: false, transcriptionsPending: false, relaunching: true), "relaunching")
+    // The new one does not load: back to the one before.
+    check(H.fallback(target: large, selected: small, selectedUsable: true, fallback: nil) == small, "back to the one that worked")
+    check(H.fallback(target: large, selected: small, selectedUsable: false, fallback: nil) == nil, "nothing to go back to")
+    check(H.fallback(target: small, selected: large, selectedUsable: true, fallback: small) == nil, "back by choice while the new one loads")
+    check(H.fallback(target: small, selected: small, selectedUsable: true, fallback: nil) == nil, "reload")
+
+    // 3. No model came: the one in use goes on, the line offers to go on.
+    check(H.afterDownload(model: large, pending: large, ended: .cancelled) == .stop(.paused), "cancelled")
+    check(H.afterDownload(model: large, pending: large, ended: .diskFull) == .stop(.failed), "disk full: no automatic retry")
+    check(H.afterDownload(model: large, pending: large, ended: .failed) == .retryLater, "failed: tried again")
+    check(H.afterDownload(model: large, pending: nil, ended: .failed) == .stop(.failed), "failed, not chosen: no automatic retry")
+
+    // 5. Quitting at any point: what is saved, and what the next launch does.
+    func relaunch(selected: String, fallback: String? = nil, pending: String? = nil, paused: Bool = false,
+                  onDisk: [String]) -> StartupModel.Plan {
+        let saved = H.saved(selected: selected, fallback: fallback, pending: pending, paused: paused)
+        return StartupModel.plan(saved: saved.selected, pending: saved.pending, onDisk: onDisk, buildDefault: large,
+                                 choices: [small, large])
+    }
+    typealias Plan = StartupModel.Plan
+    check(relaunch(selected: small, pending: large, onDisk: [small]) == Plan(use: small, download: large),
+          "quit while downloading: the old one works, the download goes on")
+    check(relaunch(selected: small, pending: large, paused: true, onDisk: [small]) == Plan(use: small), "cancelled: not started again")
+    check(relaunch(selected: small, onDisk: [small, large]) == Plan(use: small), "no switch pending: stays")
+    check(relaunch(selected: small, pending: large, onDisk: [small, large]) == Plan(use: large, fallback: small),
+          "quit after the download, before the switch")
+    check(relaunch(selected: large, fallback: small, onDisk: [small, large]) == Plan(use: large, fallback: small),
+          "quit while the new one was loading")
+    check(relaunch(selected: large, onDisk: [small, large]) == Plan(use: large), "switched")
+    func plan(_ saved: String?, _ pending: String?, _ onDisk: [String]) -> Plan {
+        StartupModel.plan(saved: saved, pending: pending, onDisk: onDisk, buildDefault: large, choices: [small, large])
+    }
+    // Settings of earlier versions: the undownloaded model saved as the choice.
+    check(plan(large, nil, [small]) == Plan(use: small, download: large), "old setting: use the model on this Mac")
+    check(plan(small, nil, [large]) == Plan(use: large, download: small), "the other way round")
+    // 7. No model on this Mac: as before.
+    check(plan(nil, nil, []) == Plan(), "fresh install: ask")
+    check(plan(large, nil, []) == Plan(use: large), "chosen, not downloaded yet, nothing else")
+    check(plan(small, large, []) == Plan(use: large), "both gone: download the one wanted")
+    check(plan(nil, nil, [small]) == Plan(use: small), "a model on this Mac: no question")
+    check(plan("Qwen3-ASR-9B", "Qwen3-ASR-9B", []) == Plan(), "unknown names: ask")
+
+    // 6. The pending model's line, and the press while it downloads.
+    check(BackgroundDownload.line(model: large, selected: small, running: true, stopping: false, stopped: nil) == .downloading,
+          "the pending download has its menu line")
+    check(BlockedPress.reason(BlockedPress.State(ready: true)) == nil, "a background download is not in the way")
+    check(L10n.format(.pendingStarted, chinese: true, "1.7B") == "正在下载 1.7B，下好会自动切换，现在可以继续用", "told at the choice")
+    check(L10n.format(.modelMenuUsing, chinese: true, "0.6B") == "识别模型：正在用 0.6B", "which one is in use")
+    check(L10n.format(.pendingDownloading, chinese: true, "Qwen3-ASR 1.7B", 42) == "正在下载“Qwen3-ASR 1.7B”：42%，下好自动切换，点此查看", "which one downloads")
+    for chinese in [true, false] {
+        for key in [L10n.Key.pendingStarted, .pendingCancelled, .pendingDiskFull, .switched, .switchFailed, .switchedModelDamaged] {
+            let text = L10n.text(key, chinese: chinese)
+            check(!["—", "–", "!", "！"].contains { text.contains($0) }, "no dash or exclamation mark: \(text)")
+        }
+    }
+}
+
+// A damaged model whose files all have the right size, across launches.
+do {
+    let small = "Qwen3-ASR-0.6B-MLX-8bit", large = "Qwen3-ASR-1.7B-MLX-8bit"
+    let fm = FileManager.default
+    let root = temporary.appendingPathComponent("damaged", isDirectory: true)
+    let resources = root.appendingPathComponent("Resources", isDirectory: true)
+    let support = root.appendingPathComponent("support", isDirectory: true)
+    let hash = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"  // "hello"
+    func manifest(_ name: String) -> ModelManifest {
+        try! JSONDecoder().decode(ModelManifest.self, from: Data("""
+        {"model": "\(name)", "sources": ["https://a.example/", "https://b.example/", "https://c.example/"],
+         "files": [{"name": "weights", "size": 5, "sha256": "\(hash)"}]}
+        """.utf8))
+    }
+    func put(_ name: String, _ text: String, in parent: URL) {
+        let directory = parent.appendingPathComponent(name, isDirectory: true)
+        try! fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        try! Data(text.utf8).write(to: directory.appendingPathComponent("weights"))
+        try! JSONEncoder().encode(manifest(name)).write(to: directory.appendingPathComponent(".voiceinput-manifest.json"))
+    }
+    put(small, "hello", in: support)
+    put(large, "jello", in: support)
+    // Each launch reads the settings anew, from a file of this test.
+    let suite = root.appendingPathComponent("settings").path
+    func marks() -> DamagedModels { DamagedModels(defaults: UserDefaults(suiteName: suite)!) }
+    func launch(saved: String, pending: String?) -> StartupModel.Plan {
+        let onDisk = [small, large].filter {
+            ModelLocator.loadable(resources: resources, manifest: manifest($0), damaged: marks().contains($0), support: support) != nil
+        }
+        return StartupModel.plan(saved: saved, pending: pending, onDisk: onDisk, buildDefault: large, choices: [small, large])
+    }
+    check(ModelLocator.existing(resources: resources, manifest: manifest(large), support: support) != nil, "it looks complete")
+    check(launch(saved: small, pending: large) == StartupModel.Plan(use: large, fallback: small), "not known to be damaged: loaded")
+    marks().insert(large)
+    marks().insert(large)
+    check(UserDefaults(suiteName: suite)!.stringArray(forKey: DamagedModels.key) == [large], "kept in the settings, once")
+    check(launch(saved: small, pending: large) == StartupModel.Plan(use: small, download: large),
+          "quit during the repair: the good model works, the repair goes on")
+    check(launch(saved: large, pending: nil) == StartupModel.Plan(use: small, download: large), "saved as the choice: the same")
+    for ended in [ModelHandover.Ended.cancelled, .failed, .diskFull] {
+        marks().downloadEnded(large, ended)
+        check(marks().contains(large), "\(ended): still damaged")
+    }
+    marks().downloadEnded(small, .downloaded)
+    check(marks().contains(large), "another model's download does not clear it")
+    // The only model: selected but not loadable, so prepareDaemon downloads it.
+    try! fm.removeItem(at: support.appendingPathComponent(small))
+    check(launch(saved: large, pending: nil) == StartupModel.Plan(use: large), "the only model")
+    check(ModelLocator.loadable(resources: resources, manifest: manifest(large), damaged: marks().contains(large), support: support) == nil,
+          "not loaded again: repaired")
+    // A model inside the app is not the damaged download.
+    put(large, "hello", in: resources.appendingPathComponent("models", isDirectory: true))
+    check(ModelLocator.loadable(resources: resources, manifest: manifest(large), damaged: true, support: support) != nil, "bundled")
+    marks().downloadEnded(large, .downloaded)
+    check(!marks().contains(large), "repaired and verified: cleared")
+}
+
+// The download thread has queued its result when the main thread handles
+// "Cancel Download": the cancel wins.
+do {
+    let small = "Qwen3-ASR-0.6B-MLX-8bit", large = "Qwen3-ASR-1.7B-MLX-8bit"
+    func finish(_ result: Result<URL, Error>, cancelFirst: Bool) -> ModelHandover.Ended {
+        let downloader = ModelDownloader(resources: temporary, modelName: large)
+        var ended: ModelHandover.Ended?
+        let queued = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            DispatchQueue.main.async { ended = ModelHandover.Ended(result, cancelled: downloader.isCancelled) }
+            queued.signal()
+        }
+        queued.wait()  // main is busy here, as with a click: the result waits
+        if cancelFirst { downloader.cancel() }
+        while ended == nil { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        return ended!
+    }
+    let failure = Result<URL, Error>.failure(DownloadError.allSourcesFailed("weights"))
+    let success = Result<URL, Error>.success(temporary)
+    let full = Result<URL, Error>.failure(DownloadError.insufficientSpace(1))
+    for result in [failure, success, full] {
+        let ended = finish(result, cancelFirst: true)
+        check(ended == .cancelled, "cancel before \(result)")
+        check(ModelHandover.afterDownload(model: large, pending: large, ended: ended) == .stop(.paused), "paused, no retry")
+    }
+    check(finish(failure, cancelFirst: false) == .failed, "failed")
+    check(finish(success, cancelFirst: false) == .downloaded, "downloaded")
+    check(finish(full, cancelFirst: false) == .diskFull, "disk full")
+    check(finish(.failure(DownloadError.cancelled), cancelFirst: false) == .cancelled, "stopped by the downloader")
+    // A download stopped by the app for a switch or a repair: how it ended
+    // makes no difference.
+    check(ModelSwitch.finish(model: large, selected: small, switchWaiting: true) == .loadSelected, "stopped for a switch")
+
+    func retries(_ model: String, cancelled: Bool = false, paused: Bool = false, pending: String? = large) -> Bool {
+        ModelHandover.retriesAutomatically(model: model, selected: small, cancelled: cancelled, pending: pending, paused: paused)
+    }
+    check(retries(large) && retries(small), "failed: tried again")
+    check(!retries(large, paused: true), "pending, cancelled: not again")
+    check(!retries(small, cancelled: true), "selected, cancelled: not again")
+    check(!retries(large, pending: nil), "not chosen any more: not again")
+}
+
+// Right ⌘ pressed while the app cannot record: the reason, and its message.
+do {
+    typealias State = BlockedPress.State
+    func reason(_ change: (inout State) -> Void) -> BlockedPress.Reason? {
+        var state = State()
+        change(&state)
+        return BlockedPress.reason(state)
+    }
+    check(reason { $0.ready = true } == nil, "ready: the press records")
+    check(reason { _ in } == .loading, "checking or loading the model")
+    check(reason { $0.relaunching = true; $0.ready = true; $0.microphoneMissing = true } == .loading, "relaunching for the permission just granted")
+    check(reason { $0.downloadPercent = 79 } == .downloading(percent: 79), "downloading, with the percent")
+    check(reason { $0.downloadPercent = 79; $0.switchWaiting = true } == .loading, "that download is being stopped for a switch")
+    check(reason { $0.downloadPercent = 79; $0.downloadCancelled = true } == .downloadCancelled, "cancelled, still stopping")
+    check(reason { $0.downloadCancelled = true } == .downloadCancelled, "cancelled")
+    check(reason { $0.retrySeconds = 30 } == .downloadRetry(seconds: 30), "failed, waiting to retry")
+    check(reason { $0.retrySeconds = 0 } == .downloadRetry(seconds: 1), "never 0 seconds")
+    check(reason { $0.diskFull = true } == .diskFull, "disk full")
+    check(reason { $0.workerExited = true } == .workerExited, "worker gone")
+    check(reason { $0.workerExited = true; $0.modelDamaged = true } == .modelDamaged, "damaged model over worker gone")
+    check(reason { $0.workerExited = true; $0.appIncomplete = true } == .appIncomplete, "bundled model over worker gone")
+    check(reason { $0.appIncomplete = true } == .appIncomplete, "no manifest in the app")
+    check(reason { $0.workerExited = true; $0.modelDamaged = true; $0.repairQueued = true; $0.switchWaiting = true } == .repairWaiting,
+          "the repair waits for another download to stop")
+    check(reason { $0.ready = true; $0.microphoneMissing = true } == .noMicrophone, "ready, no Microphone")
+    check(reason { $0.downloadPercent = 79; $0.microphoneMissing = true } == .noMicrophone, "downloading would not be enough")
+
+    let expected: [(BlockedPress.Reason, String, String)] = [
+        (.loading, "模型加载中，请稍候", "Loading model…"),
+        (.repairWaiting, "正在停止另一个模型的下载，之后重新下载损坏的文件…", "Stopping the other model’s download, then downloading the damaged files again…"),
+        (.downloading(percent: 79), "正在下载模型 79%，下载好就能用", "Downloading the model: 79%. You can use it once that’s done"),
+        (.downloadRetry(seconds: 30), "模型下载失败，30 秒后自动重试。想现在重试，点菜单栏图标，再点第一行",
+         "Model download failed, retrying in 30 s. To retry now, click the menu bar icon, then the first line"),
+        (.downloadCancelled, "模型下载已取消。点菜单栏图标，再点第一行继续下载", "Model download cancelled. Click the menu bar icon, then the first line to resume"),
+        (.diskFull, "磁盘空间不足，模型没下载完。清理后点菜单栏图标，再点第一行重试",
+         "Not enough disk space for the model. Free some space, then click the menu bar icon and the first line"),
+        (.modelDamaged, "模型文件已损坏。点菜单栏图标，再点第一行重新下载", "Model files are damaged. Click the menu bar icon, then the first line to download again"),
+        (.appIncomplete, "软件自带的模型文件有问题，请重新安装 VoiceInput", "The model files inside the app are incomplete. Install VoiceInput again"),
+        (.workerExited, "转写服务已退出。点菜单栏图标，选“重新启动 VoiceInput”", "The transcription service stopped. Click the menu bar icon and choose Restart VoiceInput"),
+        (.micNotResponding, "麦克风没有响应，请退出 VoiceInput 再重新打开", "The microphone isn’t responding. Quit VoiceInput and open it again."),
+        (.micStartFailed, "麦克风没启动成功。再试一次，或点菜单栏图标，在“麦克风”里换一个",
+         "The microphone did not start. Try again, or click the menu bar icon and pick another one under Microphone"),
+        (.noMicrophone, "没有麦克风权限。点菜单栏图标，选“打开麦克风设置”", "No Microphone permission. Click the menu bar icon and choose Open Microphone settings"),
+    ]
+    for (reason, zh, en) in expected {
+        check(BlockedPress.message(reason, chinese: true) == zh, "\(reason) zh")
+        check(BlockedPress.message(reason, chinese: false) == en, "\(reason) en")
+        for text in [zh, en] {
+            check(!["—", "–", "!", "！"].contains { text.contains($0) }, "no dash or exclamation mark: \(text)")
+        }
+    }
+    // The menu items named in the messages are the ones in the menu.
+    for chinese in [true, false] {
+        let restart = L10n.text(.restart, chinese: chinese)
+        check(BlockedPress.message(.workerExited, chinese: chinese).contains(restart), "names the restart item")
+        let microphone = L10n.format(.openSetting, chinese: chinese, L10n.text(.microphone, chinese: chinese))
+        check(BlockedPress.message(.noMicrophone, chinese: chinese).contains(microphone.replacingOccurrences(of: "…", with: "")), "names the settings item")
+    }
+
+    // The microphone did not start: said while the key is down, once.
+    check(BlockedPress.micFailure(notResponding: true, keyDown: true) == .micNotResponding, "stuck")
+    check(BlockedPress.micFailure(notResponding: false, keyDown: true) == .micStartFailed, "did not start")
+    check(BlockedPress.micFailure(notResponding: true, keyDown: false) == nil, "no key down: silent")
+    check(BlockedPress.micFailure(notResponding: false, keyDown: false) == nil, "no key down: silent")
+    check(!BlockedPress.shows(.micStartFailed, last: (.micStartFailed, "m"), onScreen: "m"), "pressed again: not again")
+    check(BlockedPress.shows(.micNotResponding, last: (.micStartFailed, "m"), onScreen: "m"), "now it is stuck: shown")
+    for chinese in [true, false] {
+        check(BlockedPress.message(.micStartFailed, chinese: chinese).contains(L10n.text(.micMenu, chinese: chinese)), "names the menu")
+    }
+
+    // One message for a double-tap, even if the percent moved in between.
+    let shown = (reason: BlockedPress.Reason.downloading(percent: 79), text: "79")
+    check(BlockedPress.shows(.downloading(percent: 79), last: nil, onScreen: nil), "first press")
+    check(!BlockedPress.shows(.downloading(percent: 80), last: shown, onScreen: "79"), "still up: not again")
+    check(BlockedPress.shows(.downloading(percent: 80), last: shown, onScreen: nil), "gone: a new press shows it")
+    check(BlockedPress.shows(.downloading(percent: 80), last: shown, onScreen: "other"), "replaced by another message: shown")
+    check(BlockedPress.shows(.loading, last: shown, onScreen: "79"), "the reason changed: shown")
+    check(!BlockedPress.shows(.downloadRetry(seconds: 8), last: (.downloadRetry(seconds: 9), "9"), onScreen: "9"), "countdown moved: not again")
 }
 
 print("\(checks - failures)/\(checks) checks passed")

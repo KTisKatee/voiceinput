@@ -103,6 +103,15 @@ final class Recorder {
     /// session's first words: keep it as the start of the first segment.
     /// Otherwise it is the grace audio after a tap and is discarded.
     func enterLocked(keepCaptured: Bool, onSegmentCut: @escaping (String) -> Void) {
+        var stragglers: [String] = []
+        defer {
+            // Cuts of an earlier session never delivered: no text will come.
+            for path in stragglers {
+                let kept = FailedRecordings.keep(path)
+                NSLog("VoiceInput: undelivered segment of an earlier session %@: %@",
+                      kept == nil ? "not kept" : "kept", kept?.path ?? path)
+            }
+        }
         queue.sync {
             self.onSegmentCut = onSegmentCut
             self.sessionId = String(UInt32.random(in: 0..<UInt32.max), radix: 36)
@@ -116,7 +125,8 @@ final class Recorder {
             self.recentFrameRMS.removeAll()
             self.locked = true
             self.cutLock.lock()
-            self.pendingCutPaths.removeAll()  // straggler from an aborted session: drop (WAV stays on disk)
+            stragglers = self.pendingCutPaths  // from an aborted session: kept (FailedRecordings), not sent
+            self.pendingCutPaths.removeAll()
             self.cutLock.unlock()
             if keepCaptured {
                 // Engine spin-up silence goes first (seedFloor skips it too):
@@ -265,7 +275,7 @@ final class Recorder {
 
     private static func segmentURL(session: String, index: Int) -> URL {
         URL(fileURLWithPath: NSTemporaryDirectory())
-            .appendingPathComponent("voiceinput-seg-\(session)-\(index).wav")
+            .appendingPathComponent(SegmentRecordings.fileName(session: session, index: index))
     }
 
     /// Main thread. Starts capture on the audio queue with the microphone
