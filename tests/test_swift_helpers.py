@@ -1,6 +1,6 @@
 """Compile and run native/tests/helpers against the app's Foundation-only helpers
-(Recordings.swift, StartupPolicy.swift, L10n.swift, MicStart.swift,
-RequestWriter.swift, ModelDownloader.swift).
+(Recordings.swift, StartupPolicy.swift, ToastQueue.swift, L10n.swift,
+MicStart.swift, RequestWriter.swift, ModelDownloader.swift).
 
 `swift test` needs Xcode's test runner, so the Swift checks are a plain
 executable that exits non-zero when a check fails.
@@ -22,6 +22,7 @@ def test_recordings_helpers(tmp_path):
     binary = tmp_path / "helpers-check"
     sources = [NATIVE / "Sources/VoiceInput/Recordings.swift",
                NATIVE / "Sources/VoiceInput/StartupPolicy.swift",
+               NATIVE / "Sources/VoiceInput/ToastQueue.swift",
                NATIVE / "Sources/VoiceInput/L10n.swift",
                NATIVE / "Sources/VoiceInput/MicStart.swift",
                NATIVE / "Sources/VoiceInput/RequestWriter.swift",
@@ -101,6 +102,29 @@ def test_blocked_press_wiring():
     assert ".nonactivatingPanel" in toast and "ignoresMouseEvents = true" in toast
     assert "orderFrontRegardless()" in toast
     assert "makeKey" not in toast and "NSApp.activate" not in toast
+
+
+def test_loading_toast_wiring():
+    """The held "loading" message follows the state: updated with every status
+    line, and by what changes without one; only updateLoadingToast holds or
+    releases it. A recording and quitting clear the way."""
+    src = (NATIVE / "Sources/VoiceInput/main.swift").read_text()
+
+    def body(start):
+        text = src[src.index(start):]
+        return text[:text.index("\n    }\n")]
+    assert "updateLoadingToast()" in body("private func updateDisplayedStatus()")
+    assert "updateLoadingToast()" in body("private func relaunch(tried:")
+    assert "window.onHide = { [weak self] in self?.updateLoadingToast() }" in src
+    update = body("private func updateLoadingToast()")
+    assert src.count("Toast.shared.hold(") == src.count("Toast.shared.release(") == 1
+    assert "Toast.shared.hold(text)" in update and "Toast.shared.release(" in update
+    ready = src[src.index("target.onReady = "):src.index("target.onText = ")]
+    assert ready.index("self.announceLoaded()") < ready.index("self.setStatus(.ready)")
+    assert ready.index("self.announceLoaded()") < ready.index("self.selectedModelLoaded()")
+    assert "missingPermissions.isEmpty" in body("private func announceLoaded()")
+    assert "Toast.shared.makeWay()" in body("private func startPTT()")
+    assert "Toast.shared.close()" in body("func applicationWillTerminate(")
 
 
 def test_model_handover_wiring():

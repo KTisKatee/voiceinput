@@ -9,6 +9,8 @@ final class DownloadWindow: NSObject, NSWindowDelegate {
     var onRetry: (() -> Void)?
     /// The window was brought to the front (the app may move it).
     var onShow: (() -> Void)?
+    /// The window is gone from the screen, however it was closed.
+    var onHide: (() -> Void)?
 
     private enum State { case downloading, done, failed }
     private var state = State.downloading
@@ -104,6 +106,7 @@ final class DownloadWindow: NSObject, NSWindowDelegate {
     func hide() {
         closeTimer?.invalidate(); closeTimer = nil
         window.orderOut(nil)
+        onHide?()
     }
 
     /// total 0 means the size is not known yet.
@@ -137,8 +140,7 @@ final class DownloadWindow: NSObject, NSWindowDelegate {
         closeTimer?.invalidate()
         guard window.isVisible else { return }
         let timer = Timer(timeInterval: 1.5, repeats: false) { [weak self] _ in
-            self?.closeTimer = nil
-            self?.window.orderOut(nil)
+            self?.hide()
         }
         RunLoop.main.add(timer, forMode: .common)
         closeTimer = timer
@@ -207,5 +209,7 @@ final class DownloadWindow: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         closeTimer?.invalidate(); closeTimer = nil
+        // Still visible at this point.
+        DispatchQueue.main.async { [weak self] in self?.onHide?() }
     }
 }

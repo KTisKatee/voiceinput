@@ -16,6 +16,7 @@ VoiceInput 是一个 Mac 菜单栏语音输入工具。语音识别用 [Qwen3-AS
 - 菜单里的“历史记录”保留最近 10 条，点一条就复制到剪贴板。
 - 某段录音没转写成功时，菜单栏和屏幕上方会提示，录音不会删掉，而是放进 `~/Library/Application Support/VoiceInput/Failed Recordings/`（最多留 20 个，最长 7 天；只清理 VoiceInput 自己放进去的录音，文件夹里别的东西不动）。万一连这个文件夹都写不进去（比如磁盘满了），提示会直说“录音也没能保存”，不会假装已保存。没听到说话时只提示“没听到说话”，不算失败。
 - 松开右 Command 后马上退出 app，或者 app 意外退出，还没转写完的录音也会放进 Failed Recordings：退出时能挪的当场挪，来不及的下次启动时挪，并提示有几段。
+- 打开 app 或切换模型后，加载期间屏幕上方会一直显示“正在加载模型”，加载好、权限也齐了就提示可以用了。
 - 还不能用的时候按右 Command，屏幕上方会弹一条提示说明原因：正在下载模型（带进度）、模型加载中、下载失败或已取消、磁盘空间不足、模型文件损坏、转写服务已退出、没有麦克风权限、麦克风没启动成功。需要你处理的，提示里会写去哪点。
 - 菜单里可以选麦克风，也可以设置开机自动启动（需要先把 app 放进“应用程序”文件夹）。
 - 注意：每次开始录音时，VoiceInput 会把系统的默认输入设备切到菜单里选中的麦克风（默认是内置麦克风，如果这台 Mac 有），之后不会改回去。这是有意的：这样蓝牙耳机不会被拿来录音、掉进低音质的通话模式，音乐照常从耳机播放。输出设备不受影响。菜单里选的麦克风只在本次运行有效，重新打开 app 后回到内置麦克风。
@@ -120,6 +121,7 @@ VoiceInput is a menu-bar dictation app for macOS. Speech recognition runs locall
 - The History menu keeps the last 10 results. Click one to copy it to the clipboard.
 - When a recording could not be transcribed, the menu bar and a message at the top of the screen say so, and the recording is not deleted: it goes to `~/Library/Application Support/VoiceInput/Failed Recordings/` (at most 20 files, kept up to 7 days; only recordings VoiceInput put there are ever cleaned up, nothing else in the folder is touched). If even that folder cannot be written (a full disk, say), the message says the recording could not be saved instead of claiming it was. Silence only shows "No speech heard"; it is not a failure.
 - If you quit right after releasing right Command, or the app ends unexpectedly, recordings not transcribed yet also go to Failed Recordings: moved at quit where possible, otherwise at the next launch, which says how many.
+- While the model loads, after launch or a model switch, a message at the top of the screen says so until it is done; it then says the app is ready, if the permissions are on.
 - Pressing right Command before the app can be used shows a message at the top of the screen with the reason: the model is downloading (with the percentage) or loading, the download failed or was cancelled, the disk is full, the model files are damaged, the transcription service stopped, the Microphone permission is missing, or the microphone did not start. If there is something for you to do, the message says where to click.
 - The menu also has a microphone picker and Start at Login (the app must be in Applications first).
 - Note: each time recording starts, VoiceInput sets the system default input device to the microphone selected in the menu (the built-in microphone by default, if the Mac has one) and leaves it there. This is deliberate: it keeps Bluetooth headphones from being opened for input and dropping into low-quality call mode, so music keeps playing on them. The output device is not changed. A microphone picked in the menu lasts until the app quits; on the next launch it is the built-in microphone again.

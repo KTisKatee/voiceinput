@@ -48,6 +48,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // user something (a recording, a long-dictation session).
     private var announceRestartWhenReady = false
     private var restartNeedsToast = false
+    // For the floating message while the model loads (LoadingNotice): a
+    // model is being prepared; it was chosen in this run, so it is named; the
+    // first-launch alert is up.
+    private var loadStarted = false
+    private var loadNamesModel = false
+    private var launchDialogOpen = false
     // The selected model failed to load and its files do not match the
     // manifest: the status line offers to download it again.
     private var modelDamaged = false
@@ -104,7 +110,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let window = DownloadWindow()
         window.onCancel = { [weak self] in self?.cancelDownloadByUser() }
         window.onRetry = { [weak self] in self?.retryModelDownload(automatic: false) }
-        window.onShow = { [weak self] in self?.arrangeWindows() }
+        window.onShow = { [weak self] in
+            self?.arrangeWindows()
+            self?.updateLoadingToast()
+        }
+        window.onHide = { [weak self] in self?.updateLoadingToast() }
         return window
     }()
     // Opens at launch while either of the two permissions is missing (see
@@ -333,12 +343,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         wireDaemon(daemon)
         // A fresh install picks its model before anything is downloaded.
         let askModel = standalone && chooseStartupModel()
+        launchDialogOpen = askModel || showsWelcome
         if !askModel { prepareDaemon() }
 
         hotkey.onPress = { [weak self] in self?.handlePress() }
         hotkey.onRelease = { [weak self] in self?.handleRelease() }
         hotkey.onLanguageToggle = { [weak self] in self?.toggleLang() }
         runFirstLaunchDialog(askModel: askModel)
+        launchDialogOpen = false
+        updateLoadingToast()
         if askModel { prepareDaemon() } else if standalone {
             startPendingDownload()
             resumeBackgroundDownloadAfterRelaunch()
@@ -419,12 +432,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         startModelDownload(resources: resources, name: name, base: base, showWindow: false)
     }
 
+    private var showsWelcome: Bool { !UserDefaults.standard.bool(forKey: "VIFirstLaunchGuideShown") }
+
     /// First launch: the welcome text and, on a fresh install, the model
     /// choice share one alert, so the user never faces two at once. Nothing
     /// is downloaded until a model button is clicked. No system permission
     /// prompt comes up by itself: the Permissions window asks for a click.
     private func runFirstLaunchDialog(askModel: Bool) {
-        let showWelcome = !UserDefaults.standard.bool(forKey: "VIFirstLaunchGuideShown")
+        let showWelcome = showsWelcome
         guard showWelcome || askModel else { return }
         UserDefaults.standard.set(true, forKey: "VIFirstLaunchGuideShown")
         let alert = NSAlert()
@@ -454,6 +469,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self else { return }
             self.ready = true
             self.daemonHasExited = false
+            // Before the status, which takes the loading message down.
+            self.announceLoaded()
             self.setStatus(.ready)
             self.refreshPermissionMenu()
             self.selectedModelLoaded()
@@ -461,7 +478,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if self.announceRestartWhenReady {
                 self.announceRestartWhenReady = false
                 self.flashStatusText(L10n.text(.serviceRestarted), duration: 3)
-                if self.restartNeedsToast { Toast.shared.show(L10n.text(.serviceRestarted)) }
                 self.restartNeedsToast = false
             }
         }
@@ -510,6 +526,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.ready = false
             self.daemonHasExited = true
             self.daemonExitStatus = status
+            // A "ready" message is not true any more.
+            Toast.shared.makeWay()
             self.setStatusText(L10n.format(.daemonExited, status))
             self.refreshPermissionMenu()
             // A model just switched to did not load: back to the one before.
@@ -641,6 +659,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let resources = Bundle.main.resourceURL else { return }
         repairQueued = false
         modelDamaged = false
+        // What loads after the repair is not the restart after a crash.
+        announceRestartWhenReady = false
+        restartNeedsToast = false
         let base = DaemonResources.resolve(resourcePath: Bundle.main.resourcePath, projectDir: projectDir)
         daemon = Daemon()
         wireDaemon(daemon)
@@ -654,10 +675,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func prepareDaemon() {
         // The new instance loads the model; see relaunch.
         if relaunching { loadAfterFailedRelaunch = true; return }
+        loadStarted = true
         let base = DaemonResources.resolve(resourcePath: Bundle.main.resourcePath, projectDir: projectDir)
         guard base.standalone,
               let resources = Bundle.main.resourceURL else {
             daemon.start(resources: base)  // development build
+            updateLoadingToast()
             return
         }
         modelGeneration += 1
@@ -1107,8 +1130,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             fallbackModel = nil
             saveModelChoice()
         }
-        if announceSwitch { Toast.shared.show(L10n.format(.switched, Self.modelSizeName(selectedModel))) }
         announceSwitch = false
+        loadNamesModel = false
         // A repair or a relaunch stopped the pending model's download.
         if backgroundStop == nil && handoverTimer == nil { startPendingDownload() }
     }
@@ -1225,6 +1248,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         daemonHasExited = false
         modelDamaged = false
         repairQueued = false
+        loadNamesModel = true
         refreshPermissionMenu()
         switch action {
         case .load:
@@ -1305,7 +1329,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateDisplayedStatus()
     }
 
+    /// Keeps the floating "loading" message up for as long as the model is
+    /// checked and loaded, and no longer (LoadingNotice). Runs with every
+    /// change of the status line.
+    private func updateLoadingToast() {
+        let state = LoadingNotice.State(
+            started: loadStarted, press: blockedPressState, restarting: announceRestartWhenReady,
+            switchingTo: loadNamesModel || announceSwitch ? Self.modelSizeName(selectedModel) : nil,
+            dialogOpen: launchDialogOpen, downloadWindowOpen: downloadWindow.isVisible)
+        if let text = LoadingNotice.text(state) {
+            Toast.shared.hold(text)
+        } else {
+            Toast.shared.release(atOnce: LoadingNotice.takenOver(state))
+        }
+    }
+
+    /// The model is loaded: what follows the "loading" message.
+    private func announceLoaded() {
+        let loaded = LoadingNotice.Loaded(
+            switchedTo: announceSwitch ? Self.modelSizeName(selectedModel) : nil,
+            restarted: announceRestartWhenReady, userAffected: restartNeedsToast,
+            usable: permissionsChecked && missingPermissions.isEmpty && hotkey.isListening && !micEngine.isWedged,
+            windowOpen: launchDialogOpen || downloadWindow.isVisible || permissionWindow.isVisible)
+        if let text = LoadingNotice.afterLoading(loaded) { Toast.shared.announce(text) }
+    }
+
     private func updateDisplayedStatus() {
+        updateLoadingToast()
         // Both are required. Without Accessibility (but with Input
         // Monitoring turned on by the user) the hotkey and recording still
         // work, but the text only reaches the clipboard.
@@ -1537,6 +1587,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func relaunch(tried: Set<PermissionRelaunch.Permission>, onFailure: @escaping () -> Void) {
         guard !relaunching else { return }
         relaunching = true
+        updateLoadingToast()
         pasteQueue.async {
             DispatchQueue.main.async { [weak self] in
                 self?.stopDaemonsForRelaunch { [weak self] daemonWasRunning in
@@ -1717,6 +1768,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // A CoreAudio call stuck on the audio queue must not hold up quitting:
     // a quick teardown gets a moment to finish, a stuck call does not.
     func applicationWillTerminate(_ notification: Notification) {
+        Toast.shared.close()
         // Recordings sent and not answered can get no text now: keep them
         // (a later launch recovers the ones still being written, see
         // LeftoverRecordings).
@@ -1787,6 +1839,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Says on screen why this press does not record. Only a floating
     /// message: the menu bar keeps its icon and its first menu line.
     private func showBlockedPress(_ reason: BlockedPress.Reason) {
+        // The "loading" message that is up already says it.
+        if reason == .loading && Toast.shared.answerWithHeld() { return }
         guard BlockedPress.shows(reason, last: lastBlockedPress, onScreen: Toast.shared.current) else { return }
         let text = BlockedPress.message(reason)
         lastBlockedPress = (reason, text)
@@ -1841,6 +1895,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             break
         }
         mode = .ptt(pressedAt: pressedAt)
+        Toast.shared.makeWay()
         setIcon("recording")
         // Still starting: the cue is scheduled when the start answers.
         if micEngine.isRunning { scheduleStartCue(pressedAt: pressedAt) }

@@ -1,5 +1,5 @@
 // Checks for the Foundation-only helpers in Sources/VoiceInput/Recordings.swift,
-// StartupPolicy.swift, L10n.swift, MicStart.swift, RequestWriter.swift and
+// StartupPolicy.swift, ToastQueue.swift, L10n.swift, MicStart.swift, RequestWriter.swift and
 // ModelDownloader.swift (ModelInstall). `swift test` cannot run without Xcode, so
 // tests/test_swift_helpers.py compiles this file together with them and runs
 // the result.
@@ -1577,6 +1577,194 @@ do {
     check(BlockedPress.shows(.downloading(percent: 80), last: shown, onScreen: "other"), "replaced by another message: shown")
     check(BlockedPress.shows(.loading, last: shown, onScreen: "79"), "the reason changed: shown")
     check(!BlockedPress.shows(.downloadRetry(seconds: 8), last: (.downloadRetry(seconds: 9), "9"), onScreen: "9"), "countdown moved: not again")
+}
+
+// The floating message while the model loads (LoadingNotice).
+do {
+    typealias State = LoadingNotice.State
+    func text(_ change: (inout State) -> Void, chinese: Bool = true) -> String? {
+        var state = State(started: true)
+        change(&state)
+        return LoadingNotice.text(state, chinese: chinese)
+    }
+    check(text { _ in } == "正在加载模型，请稍候", "launch zh")
+    check(text({ _ in }, chinese: false) == "Loading the model, please wait", "launch en")
+    check(text { $0.switchingTo = "1.7B" } == "正在加载 1.7B 模型，请稍候", "switch zh")
+    check(text({ $0.switchingTo = "1.7B" }, chinese: false) == "Loading the 1.7B model, please wait", "switch en")
+    check(text { $0.restarting = true } == L10n.text(.serviceRestarting, chinese: true), "crash: the existing text")
+    check(text { $0.restarting = true; $0.switchingTo = "0.6B" } == "正在加载 0.6B 模型，请稍候", "switched during the restart")
+    check(text { $0.press.microphoneMissing = true } != nil, "loading goes on without the Microphone")
+    check(text { $0.press.switchWaiting = true; $0.press.downloadPercent = 5 } != nil, "waiting for a download to stop")
+    let ends: [(String, (inout State) -> Void)] = [
+        ("not started", { $0.started = false }), ("ready", { $0.press.ready = true }),
+        ("ready, no Microphone", { $0.press.ready = true; $0.press.microphoneMissing = true }),
+        ("load failed or timed out", { $0.press.workerExited = true }),
+        ("model damaged", { $0.press.workerExited = true; $0.press.modelDamaged = true }),
+        ("app incomplete", { $0.press.appIncomplete = true }),
+        ("repair waits", { $0.press.repairQueued = true; $0.press.switchWaiting = true }),
+        ("downloading", { $0.press.downloadPercent = 0 }), ("download failed", { $0.press.retrySeconds = 9 }),
+        ("download cancelled", { $0.press.downloadCancelled = true }), ("disk full", { $0.press.diskFull = true }),
+        ("relaunching", { $0.press.relaunching = true }), ("first-launch alert", { $0.dialogOpen = true }),
+        ("download window", { $0.downloadWindowOpen = true }),
+    ]
+    for (name, change) in ends {
+        check(text(change) == nil, "no message: \(name)")
+        check(text { $0.restarting = true; $0.switchingTo = "1.7B"; change(&$0) } == nil, "no message, switch or restart: \(name)")
+    }
+
+    typealias Loaded = LoadingNotice.Loaded
+    func after(_ loaded: Loaded, chinese: Bool = true) -> String? { LoadingNotice.afterLoading(loaded, chinese: chinese) }
+    check(after(Loaded(usable: true)) == "可以用了，按住右 ⌘ 说话", "ready zh")
+    check(after(Loaded(usable: true), chinese: false) == "Ready. Hold Right ⌘ to speak", "ready en")
+    check(after(Loaded(usable: false)) == nil, "a permission is missing: not ready")
+    check(after(Loaded(usable: true, windowOpen: true)) == nil, "a window is up")
+    check(after(Loaded(switchedTo: "1.7B", usable: false)) == "已切换到 1.7B", "switched")
+    let restarted = L10n.text(.serviceRestarted, chinese: true)
+    check(after(Loaded(restarted: true, usable: true)) == restarted, "restarted")
+    check(after(Loaded(restarted: true, usable: false)) == nil, "restarted, not usable")
+    check(after(Loaded(restarted: true, userAffected: true, usable: false)) == restarted, "restarted, as promised")
+}
+
+// The floating messages themselves: ToastPresenter as the app runs it, with
+// a clock the test moves and the panel replaced by a log.
+final class ToastBench {
+    var now: TimeInterval = 100
+    var log: [String] = []
+    private var jobs: [(at: TimeInterval, work: DispatchWorkItem)] = []
+    private(set) lazy var toast = ToastPresenter(
+        clock: { [unowned self] in now },
+        schedule: { [unowned self] delay, work in jobs.append((now + delay, work)) },
+        render: { [unowned self] in log.append($0 ?? "-") })
+    /// Let time pass, running what was scheduled on the way.
+    func pass(_ seconds: TimeInterval) {
+        let end = now + seconds
+        while true {
+            jobs.removeAll { $0.work.isCancelled }
+            guard let next = jobs.indices.min(by: { jobs[$0].at < jobs[$1].at }), jobs[next].at <= end else { break }
+            let job = jobs.remove(at: next)
+            now = max(now, job.at)
+            job.work.perform()
+        }
+        now = end
+    }
+}
+do {
+    func bench(_ label: String, _ expected: [String], _ run: (ToastBench) -> Void, line: Int = #line) {
+        let bench = ToastBench()
+        run(bench)
+        check(bench.log == expected, "\(label): \(bench.log)", line: line)
+    }
+    bench("a shown message ends by itself", ["a"]) { $0.toast.show("a"); $0.pass(2.4) }
+    bench("a shown message ends by itself", ["a", "-"]) { $0.toast.show("a"); $0.pass(2.6) }
+    bench("a message replaces another, with its own time", ["a", "b"]) {
+        $0.toast.show("a"); $0.pass(2); $0.toast.show("b"); $0.pass(2.4)
+    }
+    bench("held: stays, however often it is confirmed", ["load"]) {
+        for _ in 0..<100 { $0.toast.hold("load"); $0.pass(1.5) }
+    }
+    bench("a check that goes on to a download never shows", []) {
+        $0.toast.hold("load"); $0.pass(0.05); $0.toast.release(atOnce: false); $0.pass(10)
+    }
+    bench("released: gone, and stays gone", ["load", "-"]) {
+        $0.toast.hold("load"); $0.pass(5); $0.toast.release(atOnce: false); $0.pass(60)
+        check($0.toast.current == nil, "nothing left")
+    }
+    bench("released early: readable first", ["load"]) {
+        $0.toast.hold("load"); $0.pass(0.5); $0.toast.release(atOnce: false); $0.pass(0.6)
+    }
+    bench("then gone", ["load", "-"]) {
+        $0.toast.hold("load"); $0.pass(0.5); $0.toast.release(atOnce: false); $0.pass(0.7)
+    }
+    bench("a window took over: at once", ["load", "-"]) {
+        $0.toast.hold("load"); $0.pass(0.2); $0.toast.release(atOnce: true)
+    }
+    bench("a window took over while it lingers", ["load", "-"]) {
+        $0.toast.hold("load"); $0.pass(0.2); $0.toast.release(atOnce: false); $0.toast.release(atOnce: true)
+    }
+    bench("quitting", ["load", "-"]) { $0.toast.hold("load"); $0.pass(1); $0.toast.clear(); $0.pass(60) }
+
+    // Ready after 0.5 s: loading is readable, then ready, then nothing.
+    bench("ready", ["load"]) {
+        $0.toast.hold("load"); $0.pass(0.5); $0.toast.announce("ready"); $0.toast.release(atOnce: false); $0.pass(0.6)
+    }
+    bench("ready", ["load", "ready"]) {
+        $0.toast.hold("load"); $0.pass(0.5); $0.toast.announce("ready"); $0.toast.release(atOnce: false); $0.pass(3)
+    }
+    bench("ready", ["load", "ready", "-"]) {
+        $0.toast.hold("load"); $0.pass(0.5); $0.toast.announce("ready"); $0.toast.release(atOnce: false); $0.pass(60)
+    }
+    bench("ready after a long load: no gap", ["load", "ready"]) {
+        $0.toast.hold("load"); $0.pass(9); $0.toast.announce("ready"); $0.toast.release(atOnce: false)
+    }
+    // A recording starts.
+    bench("recording while ready is up", ["load", "ready", "-"]) {
+        $0.toast.hold("load"); $0.pass(9); $0.toast.announce("ready"); $0.toast.release(atOnce: false)
+        $0.pass(0.3); $0.toast.makeWay(); $0.pass(60)
+    }
+    bench("recording before ready is up", ["load", "-"]) {
+        $0.toast.hold("load"); $0.pass(0.5); $0.toast.announce("ready"); $0.toast.release(atOnce: false)
+        $0.toast.makeWay(); $0.pass(60)
+    }
+    bench("a recording leaves other messages alone", ["a"]) { $0.toast.show("a"); $0.toast.makeWay(); $0.pass(2) }
+
+    // Another message while loading.
+    bench("covered", ["load", "mic"]) { $0.toast.hold("load"); $0.pass(1); $0.toast.show("mic"); $0.toast.hold("load"); $0.pass(2.4) }
+    bench("covered, then back", ["load", "mic", "load"]) { $0.toast.hold("load"); $0.pass(1); $0.toast.show("mic"); $0.pass(60) }
+    bench("loaded while covered: not back", ["load", "mic", "ready", "-"]) {
+        $0.toast.hold("load"); $0.pass(1); $0.toast.show("mic"); $0.pass(0.5)
+        $0.toast.announce("ready"); $0.toast.release(atOnce: false); $0.pass(60)
+    }
+    bench("failed while covered: not back", ["load", "mic", "-"]) {
+        $0.toast.hold("load"); $0.pass(1); $0.toast.show("mic"); $0.toast.release(atOnce: false); $0.pass(60)
+    }
+    // Going back to the model before.
+    bench("switch failed", ["load 1.7B", "failed", "load 0.6B", "ready", "-"]) {
+        $0.toast.hold("load 1.7B"); $0.pass(3)
+        $0.toast.show("failed"); $0.toast.hold("load 0.6B"); $0.pass(4)
+        $0.toast.announce("ready"); $0.toast.release(atOnce: false); $0.pass(60)
+    }
+    bench("loading again: ready is over", ["ready", "load"]) {
+        $0.toast.announce("ready"); $0.pass(0.1); $0.toast.hold("load"); $0.pass(60)
+    }
+    // A press while loading.
+    bench("a press repeats nothing", ["load"]) {
+        $0.toast.hold("load"); $0.pass(1)
+        for _ in 0..<5 { check($0.toast.answerWithHeld(), "answered"); $0.pass(0.1) }
+    }
+    bench("a press right after launch: shown now", ["load"]) { $0.toast.hold("load"); check($0.toast.answerWithHeld(), "answered") }
+    bench("nothing held: the press message is needed", []) { check(!$0.toast.answerWithHeld(), "not answered") }
+
+    // The whole way from the app's state to the screen, for every ending.
+    let endings: [(inout LoadingNotice.State) -> Void] = [
+        { $0.press.ready = true }, { $0.press.workerExited = true }, { $0.press.modelDamaged = true },
+        { $0.press.repairQueued = true }, { $0.press.downloadPercent = 0 }, { $0.press.relaunching = true },
+        { $0.downloadWindowOpen = true }, { $0.press.appIncomplete = true },
+    ]
+    for (index, end) in endings.enumerated() {
+        let bench = ToastBench()
+        var state = LoadingNotice.State(started: true)
+        func update() {
+            if let text = LoadingNotice.text(state, chinese: true) { bench.toast.hold(text) }
+            else { bench.toast.release(atOnce: LoadingNotice.takenOver(state)) }
+        }
+        update(); bench.pass(0.6)
+        check(bench.toast.current == "正在加载模型，请稍候", "up while loading")
+        end(&state)
+        update(); bench.pass(1.1)
+        check(bench.toast.current == nil && bench.log.last == "-", "ending \(index) takes it down")
+    }
+
+    // The app's own clock and main queue.
+    var log: [String] = []
+    let live = ToastPresenter { log.append($0 ?? "-") }
+    live.hold("load")
+    RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+    live.announce("ready"); live.release(atOnce: false)
+    check(log == ["load"], "live: loading first \(log)")
+    RunLoop.main.run(until: Date().addingTimeInterval(1.2))
+    check(log == ["load", "ready"], "live: then ready \(log)")
+    RunLoop.main.run(until: Date().addingTimeInterval(2.5))
+    check(log == ["load", "ready", "-"], "live: then nothing \(log)")
 }
 
 print("\(checks - failures)/\(checks) checks passed")

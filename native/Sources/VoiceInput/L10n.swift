@@ -39,7 +39,7 @@ enum L10n {
         case manifestError, bundledIncomplete, daemonError, daemonExited
         case transcriptionFailed, transcriptionFailedToast, transcriptionFailedNotSavedToast, noSpeech
         case segmentsLost, segmentsLostNotSaved, serviceRestarted, serviceRestarting, modelDamaged, repairWaiting
-        case lockEndedRestarting, lockEndedStopped, loadingShort, recoveredRecordings, recoveredNotSaved
+        case lockEndedRestarting, lockEndedStopped, loadingShort, loadingToast, loadingModelToast, readyToast, recoveredRecordings, recoveredNotSaved
         case downloadFailed, downloadRetry, diskSpace, diskFull, invalidManifest, allSourcesFailed, authNeeded
         case accessibility, microphone, openSetting, useAfterAuthorization
         case restart, restartError, tapFailed, loginItem, moveToApplications, loginItemError, loginItemApproval, openLoginSettings, alertOK
@@ -90,6 +90,10 @@ enum L10n {
         case .lockEndedRestarting: pair = ("转写服务意外停止，长转写已结束。服务重启好后会提示，到时再按右 ⌘", "The transcription service stopped, so long dictation ended. You’ll see a notice when it has restarted; then press Right ⌘ again")
         case .lockEndedStopped: pair = ("转写服务意外停止，长转写已结束。请在菜单里重新启动 VoiceInput", "The transcription service stopped, so long dictation ended. Restart VoiceInput from the menu")
         case .loadingShort: pair = ("模型加载中，请稍候", "Loading model…")
+        // The floating message while the model loads. %@: "1.7B".
+        case .loadingToast: pair = ("正在加载模型，请稍候", "Loading the model, please wait")
+        case .loadingModelToast: pair = ("正在加载 %@ 模型，请稍候", "Loading the %@ model, please wait")
+        case .readyToast: pair = ("可以用了，按住右 ⌘ 说话", "Ready. Hold Right ⌘ to speak")
         case .recoveredRecordings: pair = ("上次有 %d 段录音没转写完，已保存到 Failed Recordings 文件夹", "%d recordings from last time were not transcribed; saved in the Failed Recordings folder")
         case .recoveredNotSaved: pair = ("上次有 %d 段录音没转写完，其中 %d 段没能保存", "%d recordings from last time were not transcribed; %d of them could not be saved")
         case .downloadFailed: pair = ("模型下载失败，点此重试", "Model download failed, click to retry")

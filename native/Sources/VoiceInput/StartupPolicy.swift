@@ -796,3 +796,60 @@ enum BlockedPress {
         return !reason.isSameKind(as: last.reason)
     }
 }
+
+/// The floating message while the model is checked and loaded, and the one
+/// after it. The first is worked out from the state each time that changes,
+/// so every way loading can end takes it down.
+enum LoadingNotice {
+    struct State: Equatable {
+        /// The app has begun to prepare a model.
+        var started = false
+        var press = BlockedPress.State()
+        /// The worker is being restarted after a crash.
+        var restarting = false
+        /// The model being switched to (or back to), "1.7B".
+        var switchingTo: String?
+        /// The first-launch alert is up.
+        var dialogOpen = false
+        var downloadWindowOpen = false
+    }
+
+    /// The message to keep up now; nil: none.
+    static func text(_ state: State, chinese: Bool = L10n.chinese) -> String? {
+        guard state.started, !takenOver(state) else { return nil }
+        // Loading goes on with or without the Microphone permission.
+        var press = state.press
+        press.microphoneMissing = false
+        guard BlockedPress.reason(press) == .loading else { return nil }
+        if let name = state.switchingTo { return L10n.format(.loadingModelToast, chinese: chinese, name) }
+        return L10n.text(state.restarting ? .serviceRestarting : .loadingToast, chinese: chinese)
+    }
+
+    /// A window says what is going on, or this instance is about to quit:
+    /// the message goes at once.
+    static func takenOver(_ state: State) -> Bool {
+        state.dialogOpen || state.downloadWindowOpen || state.press.relaunching
+    }
+
+    struct Loaded: Equatable {
+        /// The user switched to this model.
+        var switchedTo: String?
+        /// Loaded again after a crash, and whether that cost the user
+        /// something (a recording, a long-dictation session).
+        var restarted = false
+        var userAffected = false
+        /// Both permissions are on and the hotkey listens.
+        var usable = false
+        /// The first-launch alert, the download or the Permissions window
+        /// is up.
+        var windowOpen = false
+    }
+
+    /// What to say once the model is loaded; nil: nothing.
+    static func afterLoading(_ loaded: Loaded, chinese: Bool = L10n.chinese) -> String? {
+        if let name = loaded.switchedTo { return L10n.format(.switched, chinese: chinese, name) }
+        if loaded.restarted && loaded.userAffected { return L10n.text(.serviceRestarted, chinese: chinese) }
+        guard loaded.usable, !loaded.windowOpen else { return nil }
+        return L10n.text(loaded.restarted ? .serviceRestarted : .readyToast, chinese: chinese)
+    }
+}
